@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8"><img src="assets/model-weights.svg" height="24" alt="Hugging Face · Qwen4-35B-A3B-FP8"></a>
-  <img src="assets/bilibili.svg" height="24" alt="Bilibili Demo">
+  <a href="https://www.bilibili.com/video/BV19vSJz9ERh"><img src="assets/bilibili.svg" height="24" alt="Bilibili Demo"></a>
   <img src="assets/lang-en-active.svg" height="24" alt="English">
   <a href="README_zh.md"><img src="assets/lang-zh.svg" height="24" alt="简体中文"></a>
 </p>
