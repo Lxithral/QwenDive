@@ -26,7 +26,6 @@ import queue
 import re
 import shutil
 import ssl
-import struct
 import subprocess
 import sys
 import threading
@@ -42,15 +41,15 @@ import websockets
 from PIL import Image, ImageDraw, ImageGrab
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-# Support launching directly (`python qwendive_app.py`) or as module (`python -m qwendive.qwendive_app`)
+# Support launching directly (`python qwendive_app.py`) or as module (`python -m client.qwendive_app`)
 _THIS_DIR = str(Path(__file__).resolve().parent)
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from edge_audio import LocalSenseVoiceEngine, LocalSileroVAD
-from local_shortcuts import FAST_APP_MAP, try_execute_local_shortcut
+from local_shortcuts import launch_known_app, try_execute_local_shortcut
 from memory_store import LocalMemoryStore
-from subtask_runner import BackgroundSubtaskRunner, is_command_destructive
+from subtask_runner import BackgroundSubtaskRunner
 from uia_inspector import extract_foreground_uia
 
 # ---- 64-Bit Safe Win32 DPI-Aware + Screen Exclusion + Fast BitBlt + Direct Unicode Input ----
@@ -394,24 +393,14 @@ def execute_action_batch(
                 time.sleep(0.18)
             elif act == "open_app":
                 app_spec = str(a.get("app", "")).strip()
-                low = app_spec.lower()
-                if low.startswith("http://") or low.startswith("https://") or low.startswith("ms-"):
-                    os.startfile(app_spec)
-                elif low in FAST_APP_MAP:
-                    target = FAST_APP_MAP[low]
-                    if isinstance(target, str):
-                        os.startfile(target)
-                    else:
-                        subprocess.Popen(target, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    # Try focusing an already-open desktop app first before spawning a shell command!
+                if not launch_known_app(app_spec):
+                    # Preserve focus-first behavior for apps outside the shortcut map.
                     ok_f, desc_f = focus_open_window(app_spec)
-                    if not ok_f:
-                        subprocess.Popen(["cmd", "/c", "start", "", app_spec], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    else:
+                    if ok_f:
                         details.append(f"focus_existing:{desc_f}")
                         time.sleep(0.16)
                         continue
+                    os.startfile(app_spec)
                 details.append(f"open:{app_spec}")
                 time.sleep(0.18)
             elif act == "bg_subtask":
@@ -1283,7 +1272,7 @@ class QwenDiveWorker(QtCore.QObject):
                 self.sig_state.emit("listening", "聆听中")
                 return
 
-        # 4. Forward compact UTF-8 text + UIA + rolling memory (+ user drawn red ink if any!) to 01 Qwen4-35B
+        # Send the transcript, UI context and recent activity without microphone audio.
         self._last_user_text = txt
         ctx = get_window_context(include_uia=True)
         payload: dict[str, Any] = {
@@ -1621,6 +1610,8 @@ class QwenDiveWorker(QtCore.QObject):
                                 asyncio.create_task(_run_exec())
                             elif mtype == "approval_request":
                                 self.sig_approval.emit(str(msg.get("summary", "敏感操作")))
+                            elif mtype == "approval_closed":
+                                self.sig_clear_approval.emit()
                             elif mtype == "barge_in":
                                 self.abort_ev.set()
                                 self.speaker.stop()
@@ -2159,28 +2150,7 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
         self.worker.enqueue({"type": "approval_decision", "approved": ok})
 
 
-def _load_dotenv_defaults() -> None:
-    """Lightweight .env loader (no extra dependency) checking repo root and client dir."""
-    here = Path(__file__).resolve().parent
-    for env_path in (here.parent / ".env", here / ".env"):
-        if not env_path.is_file():
-            continue
-        try:
-            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k and k not in os.environ:
-                    os.environ[k] = v
-        except Exception:
-            pass
-
-
 def main() -> None:
-    _load_dotenv_defaults()
     ap = argparse.ArgumentParser(description="QwenDive (千跃) — Full-Duplex Edge-Speech + Qwen4 Desktop Co-Pilot")
     ap.add_argument(
         "--server",

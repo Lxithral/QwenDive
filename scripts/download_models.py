@@ -7,13 +7,16 @@
 from __future__ import annotations
 
 import shutil
+import sys
 import tarfile
 import urllib.request
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-MODELS_DIR = REPO_ROOT / "client" / "models"
-SENSEVOICE_DIR = MODELS_DIR / "sense-voice-int8"
+# Direct script execution places scripts/ on sys.path instead of the repository root.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from client.config import MODELS_DIR, SENSEVOICE_DIR
 
 SILERO_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
 SENSEVOICE_URL = (
@@ -65,7 +68,7 @@ def main() -> None:
     # 3. SenseVoice-Small int8
     sv_model = SENSEVOICE_DIR / "model.int8.onnx"
     sv_tokens = SENSEVOICE_DIR / "tokens.txt"
-    if not (sv_model.exists() and sv_tokens.exists() and sv_model.stat().st_size > 100_000_000):
+    if not (sv_model.exists() and sv_tokens.exists() and sv_tokens.stat().st_size and sv_model.stat().st_size > 100_000_000):
         archive = MODELS_DIR / "sense-voice-int8.tar.bz2"
         _download(SENSEVOICE_URL, archive)
         print(f"[Extract] {archive} -> {SENSEVOICE_DIR}")
@@ -77,6 +80,8 @@ def main() -> None:
                     if src_f is not None:
                         with open(SENSEVOICE_DIR / base, "wb") as out_f:
                             shutil.copyfileobj(src_f, out_f)
+        if not all(path.is_file() and path.stat().st_size for path in (sv_model, sv_tokens)):
+            raise RuntimeError(f"Missing SenseVoice model or tokens in {archive}")
         archive.unlink(missing_ok=True)
     else:
         print(f"[Skip] Already present: {sv_model}")

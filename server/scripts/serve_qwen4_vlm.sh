@@ -6,6 +6,12 @@
 #   MODEL_PATH=/models/Qwen4-35B-A3B-FP8 ./server/scripts/serve_qwen4_vlm.sh 0,1 8145 2 32768
 set -euo pipefail
 
+# Honor the same served model name as the gateway, with explicit overrides first.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [[ -z "${QWENDIVE_VLLM_MODEL:-}" && -f "${REPO_ROOT}/.env" ]]; then
+  QWENDIVE_VLLM_MODEL="$(source "${REPO_ROOT}/.env" && printf '%s' "${QWENDIVE_VLLM_MODEL:-}")"
+fi
+
 GPU_IDS="${1:-0,1}"
 PORT="${2:-8145}"
 TP_SIZE="${3:-2}"

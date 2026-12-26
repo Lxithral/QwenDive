@@ -21,18 +21,18 @@ import struct
 import time
 import uuid
 import zlib
-from pathlib import Path
 from typing import Any
 
 import av
 import httpx
 import numpy as np
 from PIL import Image
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-try:
+if __package__:
+    from .approval import contains_sensitive_command, voice_decision
     from .voice_pipeline import (
         DualStreamingTTS,
         SenseVoiceASR,
@@ -40,9 +40,9 @@ try:
         fast_addressee_screen,
         has_early_preempt,
         is_in_call_app,
-        split_clauses_streaming,
     )
-except ImportError:
+else:
+    from approval import contains_sensitive_command, voice_decision
     from voice_pipeline import (
         DualStreamingTTS,
         SenseVoiceASR,
@@ -50,7 +50,6 @@ except ImportError:
         fast_addressee_screen,
         has_early_preempt,
         is_in_call_app,
-        split_clauses_streaming,
     )
 
 SYSTEM2_VLLM_URL = os.environ.get("QWENDIVE_VLLM_URL", "http://127.0.0.1:8145/v1").rstrip("/")
@@ -177,7 +176,13 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
-# vLLM XGrammar Native JSON Schema — MATHEMATICALLY GUARANTEES 100.00% Valid JSON (ZERO parse failures!)
+# Keep schema decoding and shorthand normalization in sync.
+ACTION_TYPES = [
+    "focus_window", "open_app", "click", "double_click", "right_click", "type",
+    "hotkey", "scroll", "wait", "annotate", "callout", "bg_subtask", "recall_memory",
+]
+
+# Constrain the planner response to the desktop action schema.
 QWENDIVE_STEP_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -198,10 +203,7 @@ QWENDIVE_STEP_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "act": {
                         "type": "string",
-                        "enum": [
-                            "focus_window", "open_app", "click", "double_click", "right_click", "type",
-                            "hotkey", "scroll", "wait", "annotate", "callout", "bg_subtask", "recall_memory",
-                        ],
+                        "enum": ACTION_TYPES,
                     },
                     "app": {"type": "string"},
                     "x": {"type": "integer"},
@@ -289,14 +291,13 @@ def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_actions, list):
         return []
     out: list[dict[str, Any]] = []
-    known = ("focus_window", "open_app", "click", "double_click", "right_click", "type", "hotkey", "scroll", "wait", "annotate", "callout", "bg_subtask", "recall_memory")
     for item in raw_actions:
         if not isinstance(item, dict):
             continue
         if item.get("act"):
             out.append(item)
             continue
-        for k in known:
+        for k in ACTION_TYPES:
             if k in item:
                 a = dict(item)
                 val = a.pop(k)
@@ -369,8 +370,7 @@ async def _plan_skydive_windows_batch(
     annotate_only: bool = False,
     addressee_ctx: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, float, str]:
-    """Dual-Track Fast (`reasoning_effort=none`) vs Planning (`reasoning_effort=low`) Qwen4-35B-A3B-FP8 planner
-    with Windows UIA Control Tree + User Red-Ink Draw + Persistent Memory + Layer-3 Addressee Gate."""
+    """Plan a desktop step using the current UI tree, screen and conversation context."""
     sw = int(win_ctx.get("screen_w", 2560))
     sh = int(win_ctx.get("screen_h", 1440))
     fg = win_ctx.get("foreground_title", "(unknown)")
@@ -395,7 +395,6 @@ async def _plan_skydive_windows_batch(
 
     use_plan = _should_use_planning_mode(user_text, step=int(actx.get("step", 1)))
     track = "plan" if use_plan else "fast"
-    effort = "low" if use_plan else "none"
 
     sys_prompt = SKYDIVE_SYSTEM_ANNOTATE if annotate_only else SKYDIVE_SYSTEM_CONTROL
     step_num = int(actx.get("step", 1))
@@ -417,8 +416,7 @@ async def _plan_skydive_windows_batch(
         f"GOAL_UTTERANCE:{user_text}"
     )
 
-    # CRITICAL FIX: ALWAYS disable raw CoT leakage into `content` + enforce vLLM XGrammar `json_schema`!
-    # Guarantees 100.00% valid JSON on EVERY Fast & Planning step (ZERO "这步没解析出来" ever again!)
+    # Both tracks use structured decoding. Planning gets a larger output budget.
     payload: dict[str, Any] = {
         "model": SYSTEM2_MODEL,
         "messages": [
@@ -907,10 +905,8 @@ class NativeSkydiveSession:
                     )
 
             exec_actions = [a for a in actions if str(a.get("act", "")).lower() not in ("annotate", "callout")]
-            if exec_actions and all(a.get("act") == "bg_subtask" for a in exec_actions):
-                danger_re = re.compile(r"\b(remove-item|rm|del|erase|rmdir|format-volume|shutdown|stop-process|taskkill|iex|invoke-expression)\b|\bformat\s+[a-z]:", re.I)
-                any_danger = any(bool(danger_re.search(str(a.get("cmd", "")))) for a in exec_actions)
-                sensitive = any_danger
+            # Command rules can add an approval requirement, never clear a planner flag.
+            sensitive = sensitive or contains_sensitive_command(exec_actions)
             spoken_in_parallel = False
             if exec_actions and not self.annotate_only:
                 need_gate = (self.safety_mode == "strict") or (self.safety_mode == "smart" and sensitive)
@@ -927,6 +923,8 @@ class NativeSkydiveSession:
                         self.pending_approval_ok = False
                     finally:
                         self.pending_approval_ev = None
+                    # Voice decisions and timeouts must dismiss the same UI as a click.
+                    await self.send_json({"type": "approval_closed"})
                     if not self.pending_approval_ok or turn_id != self.turn_id:
                         await self.speak(turn_id, "好的，已取消。")
                         return
@@ -1006,14 +1004,9 @@ class NativeSkydiveSession:
         if not clean:
             return
         if self.pending_approval_ev is not None:
-            low = clean.lower()
-            if any(k in low for k in ("确认", "批准", "同意", "执行", "可以", "行", "好", "ok", "yes")):
-                self.pending_approval_ok = True
-                self.pending_approval_ev.set()
-                await self.send_json({"type": "transcript_final", "text": clean, "asr_ms": round(asr_ms, 1)})
-                return
-            if any(k in low for k in ("取消", "拒绝", "不要", "停", "算了", "no", "cancel")):
-                self.pending_approval_ok = False
+            decision = voice_decision(clean)
+            if decision is not None:
+                self.pending_approval_ok = decision
                 self.pending_approval_ev.set()
                 await self.send_json({"type": "transcript_final", "text": clean, "asr_ms": round(asr_ms, 1)})
                 return
@@ -1339,7 +1332,7 @@ async def ws_skydive_native(ws: WebSocket):
                 await sess.trigger_barge_in("user_esc")
             elif mtype == "approval_decision":
                 if sess.pending_approval_ev is not None:
-                    sess.pending_approval_ok = bool(data.get("approved", False))
+                    sess.pending_approval_ok = data.get("approved") is True
                     sess.pending_approval_ev.set()
             elif mtype == "config":
                 if data.get("safety_mode") in ("smart", "strict", "auto"):

@@ -14,7 +14,6 @@ import subprocess
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any
 
 user32 = ctypes.windll.user32
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
@@ -121,18 +120,17 @@ def _scroll(dy: int) -> None:
     user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
 
-def _launch_app(spec: str) -> None:
-    low = spec.lower().strip()
-    if low.startswith("http://") or low.startswith("https://") or low.startswith("ms-"):
-        os.startfile(spec)
-        return
-    target = FAST_APP_MAP.get(low)
+def launch_known_app(spec: str) -> bool:
+    """Launch mapped apps and URLs without passing user text to a command shell."""
+    key = spec.strip().lower()
+    target = spec if key.startswith(("https://", "http://", "ms-")) else FAST_APP_MAP.get(key)
+    if target is None:
+        return False
     if isinstance(target, str):
         os.startfile(target)
-    elif isinstance(target, list):
-        subprocess.Popen(target, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        subprocess.Popen(["cmd", "/c", "start", "", spec], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(target, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
 
 
 @dataclass
@@ -181,20 +179,20 @@ def try_execute_local_shortcut(text: str, annotate_only: bool = False) -> Shortc
     if m_open:
         app_key = m_open.group(1).strip()
         if app_key in FAST_APP_MAP:
-            _launch_app(app_key)
+            launch_known_app(app_key)
             return ShortcutResult(True, f"本地秒开:{app_key}", f"已打开{app_key}。", (time.perf_counter() - t0) * 1000.0)
 
     # 2. Direct web search ("百度搜XXX" / "打开百度搜XXX" / "B站搜XXX")
     m_bd = re.fullmatch(r"(?:打开)?(?:百度|baidu)(?:搜索|搜一下|搜|查一下|查)(.+)", cmd)
     if m_bd and m_bd.group(1):
         q = m_bd.group(1).strip()
-        _launch_app("https://www.baidu.com/s?wd=" + urllib.parse.quote(q))
+        launch_known_app("https://www.baidu.com/s?wd=" + urllib.parse.quote(q))
         return ShortcutResult(True, f"百度搜索:{q}", f"已打开百度搜{q[:10]}。", (time.perf_counter() - t0) * 1000.0)
 
     m_bili = re.fullmatch(r"(?:打开)?(?:b站|bilibili|哔哩哔哩)(?:搜索|搜一下|搜)(.+)", cmd)
     if m_bili and m_bili.group(1):
         q = m_bili.group(1).strip()
-        _launch_app("https://search.bilibili.com/all?keyword=" + urllib.parse.quote(q))
+        launch_known_app("https://search.bilibili.com/all?keyword=" + urllib.parse.quote(q))
         return ShortcutResult(True, f"B站搜索:{q}", f"已打开B站搜{q[:10]}。", (time.perf_counter() - t0) * 1000.0)
 
     # 3. Volume & media controls

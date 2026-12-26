@@ -3,31 +3,17 @@
 Allows QwenDive to handle complex engineering / file / diagnostic tasks in the background
 WITHOUT stealing the user's mouse or blocking ongoing voice conversation:
   - Read-only / safe diagnostic PowerShell & Python tasks run immediately asynchronously
-  - Destructive / write commands require explicit user approval first
+  - The gateway checks batches for sensitive commands before dispatch
   - Streams concise summary back to QwenDive console + optional voice notification when finished!
 """
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import threading
 import time
 import uuid
 from typing import Callable
-
-DANGEROUS_PATTERNS = (
-    r"\bremove-item\b", r"\brm\b", r"\bdel\b", r"\berase\b", r"\brmdir\b", r"\bformat-volume\b", r"\bformat\s+[a-z]:",
-    r"\bshutdown\b", r"\brestart-computer\b", r"\bstop-process\b", r"\btaskkill\b",
-    r"\breg\s+delete\b", r"\bnet\s+user\b", r"\bset-executionpolicy\b", r"\bcurl\b.*\|",
-    r"\biwr\b.*\|", r"\binvoke-expression\b", r"\biex\b",
-)
-
-
-def is_command_destructive(cmd: str) -> bool:
-    low = cmd.lower()
-    return any(re.search(pat, low) for pat in DANGEROUS_PATTERNS)
-
 
 class BackgroundSubtaskRunner:
     def __init__(self, on_done_cb: Callable[[str, str, bool, str], None]):

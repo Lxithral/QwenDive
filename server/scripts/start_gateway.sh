@@ -8,10 +8,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 if [ -f "${REPO_ROOT}/.env" ]; then
+  # Match the vLLM launcher's precedence for an explicit model override.
+  model_override="${QWENDIVE_VLLM_MODEL:-}"
   set -a
   # shellcheck disable=SC1091
   source "${REPO_ROOT}/.env"
   set +a
+  if [[ -n "$model_override" ]]; then
+    export QWENDIVE_VLLM_MODEL="$model_override"
+  fi
 fi
 
 PORT="${1:-8151}"

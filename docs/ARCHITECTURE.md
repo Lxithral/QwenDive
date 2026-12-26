@@ -82,7 +82,7 @@ flowchart LR
 
 ### 3.6 本地持久化记忆与异步后台子任务
 - **情景记忆**（`client/memory_store.py`）：SQLite（`~/.qwendive/memory.db`）+ 低清关键帧缩略图（`~/.qwendive/thumbs/`，自动滚动保留 220 张），支持按时间段与关键词跨应用回溯。
-- **后台异步子任务**（`client/subtask_runner.py`）：文件/代码/Git/日志诊断以 `bg_subtask` 在独立后台线程跑 PowerShell，不抢占用户鼠标；高危命令由正则安全门控强制弹出人工审批条。
+- **后台异步子任务**（`client/subtask_runner.py`）：文件/代码/Git/日志诊断以 `bg_subtask` 在独立后台线程跑 PowerShell，不抢占用户鼠标；默认智能模式下，网关会保留模型的敏感标记，并检查混合动作中的每条后台命令。命中风险规则时需确认。规则只覆盖已知模式，不能替代系统权限隔离。
 
 ---
 

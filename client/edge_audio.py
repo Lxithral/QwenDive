@@ -13,7 +13,6 @@
 """
 from __future__ import annotations
 
-import os
 import re
 import threading
 import time
@@ -24,9 +23,12 @@ from typing import Any
 
 import numpy as np
 
-MODELS_DIR = Path(os.environ.get("QWENDIVE_MODELS_DIR", str(Path(__file__).resolve().parent / "models")))
+if __package__:
+    from .config import MODELS_DIR, SENSEVOICE_DIR
+else:
+    from config import MODELS_DIR, SENSEVOICE_DIR
+
 SILERO_PATH = MODELS_DIR / "silero_vad.onnx"
-SENSEVOICE_DIR = MODELS_DIR / "sense-voice-int8"
 CAMPPLUS_PATH = MODELS_DIR / "3dspeaker_campplus.onnx"
 
 PROFILE_DIR = Path.home() / ".qwendive"
