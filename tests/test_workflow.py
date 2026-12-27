@@ -8,6 +8,7 @@ from unittest.mock import patch
 from client.config import ROOT, resolve_models_dir
 from server.action_norm import normalize_planner_actions, uia_to_pixel
 from server.approval import contains_sensitive_command, voice_decision
+from server.lessons import add_lesson, load_lessons
 from server.llm_compat import adapt_chat_payload, build_auth_headers
 
 
@@ -152,3 +153,18 @@ class ActionNormTests(unittest.TestCase):
         self.assertEqual(actions[1]["text"], "bilibili.com")
         self.assertNotIn("x", actions[1])
         self.assertIs(actions[1]["press_enter"], True)
+
+
+class LessonsTests(unittest.TestCase):
+    def test_add_dedupe_and_persist(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lessons.json"
+            self.assertEqual(load_lessons(path), [])
+            add_lesson("打开网址时点击地址栏左侧空白处，不要点中间", path)
+            add_lesson("  打开网址时点击地址栏左侧空白处，不要点中间 ", path)
+            add_lesson("打开B站直接用 bilibili.com", path)
+            lessons = load_lessons(path)
+            self.assertEqual(len(lessons), 2)
+            self.assertIn("打开B站直接用 bilibili.com", lessons)

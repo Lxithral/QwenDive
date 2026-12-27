@@ -35,6 +35,7 @@ if __package__:
     from .action_norm import ACTION_TYPES, normalize_planner_actions, uia_to_pixel
     from .approval import contains_sensitive_command, voice_decision
     from .llm_compat import adapt_chat_payload, build_auth_headers
+    from .lessons import add_lesson, load_lessons
     from .voice_pipeline import (
         DualStreamingTTS,
         SenseVoiceASR,
@@ -47,6 +48,7 @@ else:
     from action_norm import ACTION_TYPES, normalize_planner_actions, uia_to_pixel
     from approval import contains_sensitive_command, voice_decision
     from llm_compat import adapt_chat_payload, build_auth_headers
+    from lessons import add_lesson, load_lessons
     from voice_pipeline import (
         DualStreamingTTS,
         SenseVoiceASR,
@@ -197,6 +199,7 @@ QWENDIVE_STEP_SCHEMA: dict[str, Any] = {
         "sensitive": {"type": "boolean"},
         "speak": {"type": "string"},
         "explanation": {"type": "string"},
+        "learn": {"type": "string"},
         "actions": {
             "type": "array",
             "items": {
@@ -261,7 +264,9 @@ _SKYDIVE_SYSTEM_BASE = (
     "5. DIRECT URL JUMPS: GitHub search -> `https://github.com/search?q=<kw>&type=repositories`, Bilibili -> `https://search.bilibili.com/all?keyword=<kw>`, Baidu -> `https://www.baidu.com/s?wd=<kw>`.\n"
     "6. SELECTIVE EXECUTION: Only return `addressed:false` on unmistakable third-party human chat / meeting talk. NEVER ignore user corrections or complaints.\n"
     "7. UIA GROUNDING & STUCK RECOVERY: Prefer exact `(x,y)` from `UIA_CONTROLS`. If `STUCK_WARNING` appears, NEVER repeat the same failed action — switch strategy immediately!\n"
-    "8. `type` ACTIONS MUST INCLUDE NON-EMPTY `text` — e.g. {\"act\":\"type\",\"text\":\"bilibili.com\",\"press_enter\":true}. NEVER omit `text`! To enter a URL: {\"act\":\"hotkey\",\"keys\":[\"ctrl\",\"l\"]} then {\"act\":\"type\",\"text\":\"bilibili.com\",\"press_enter\":true}."
+    "8. `type` ACTIONS MUST INCLUDE NON-EMPTY `text` — e.g. {\"act\":\"type\",\"text\":\"bilibili.com\",\"press_enter\":true}. NEVER omit `text`! To enter a URL: {\"act\":\"hotkey\",\"keys\":[\"ctrl\",\"l\"]} then {\"act\":\"type\",\"text\":\"bilibili.com\",\"press_enter\":true}.\n"
+    "9. LEARNED_RULES in the input are the user's own previously taught preferences/procedures — they have HIGHEST PRIORITY. Whenever a learned rule applies, follow it exactly instead of inventing your own method.\n"
+    "10. LEARNING: When the user teaches a lasting preference, procedure or correction (e.g. 以后/下次/每次/记住/别再/应该先…), set top-level \"learn\" to ONE concise imperative Chinese rule to remember next time (e.g. \"打开网址时点击地址栏左侧空白处，不要点中间\"). Otherwise leave \"learn\": \"\"."
 )
 
 COMPOUND_GOAL_HINTS = (
@@ -290,6 +295,23 @@ SKYDIVE_SYSTEM_ANNOTATE = _SKYDIVE_SYSTEM_BASE + "\nMODE: ANNOTATE-ONLY — DO N
 
 def _is_explain_request(text: str) -> bool:
     return any(k in text for k in ("讲解", "解释", "总结", "介绍", "啥意思", "什么意思", "讲一下", "说说这个"))
+
+
+_TEACHING_HINTS = (
+    "记住", "以后", "下次", "每次", "别再", "不要再", "从今以后", "记一下",
+    "你要记得", "学着", "学会", "按我说的", "要这样", "应该先",
+)
+
+
+def _detect_lesson(plan: dict[str, Any], user_text: str) -> str:
+    """Return a rule to remember: explicit plan.learn wins, else a user teaching utterance."""
+    learn = str(plan.get("learn") or "").strip()
+    if learn:
+        return learn[:240]
+    utt = (user_text or "").strip()
+    if len(utt) >= 4 and any(k in utt for k in _TEACHING_HINTS):
+        return utt[:240]
+    return ""
 
 
 def _is_lazy_meta_text(text: str) -> bool:
@@ -387,6 +409,7 @@ async def _plan_skydive_windows_batch(
         f"STATE_LEDGER: plan={json.dumps(ledger_plan, ensure_ascii=False)} completed={json.dumps(ledger_done, ensure_ascii=False)}\n"
         f"CONV: last_ai_age={last_age:.1f}s last_ai={last_ai!r} proximity={prox} vp={vp_zone} aed={aed} force_addressed={str(force_addr).lower()}\n"
         f"MEMORY_RECENT:{mem_recent}\n"
+        f"LEARNED_RULES:{json.dumps(load_lessons(), ensure_ascii=False)}\n"
         f"RECENT_HEARD:{overheard}\n"
         f"HIST:{hist_txt}\n"
         f"{('URGENT_LIVE_USER_STEERING:' + ' | '.join(live_steer) + chr(10)) if live_steer else ''}"
@@ -803,6 +826,11 @@ class NativeSkydiveSession:
                 if utt_id:
                     await self.send_json({"type": "command_confirmed", "utt_id": utt_id})
 
+            learned_rule = _detect_lesson(plan, user_text)
+            if learned_rule:
+                add_lesson(learned_rule)
+                print(f"[LEARNED] {learned_rule}", flush=True)
+
             actions = plan.get("actions") or []
             speak_txt = str(plan.get("speak") or "").strip()
             explain_txt = str(plan.get("explanation") or "").strip()
@@ -858,6 +886,8 @@ class NativeSkydiveSession:
 
             if not done:
                 speak_txt = ""
+            if learned_rule and not speak_txt:
+                speak_txt = "记住了"
             if speak_txt and done:
                 self.last_ai_said = speak_txt
 

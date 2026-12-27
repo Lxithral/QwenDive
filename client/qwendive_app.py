@@ -1044,6 +1044,7 @@ class QwenDiveWorker(QtCore.QObject):
     sig_ignored = QtCore.pyqtSignal(str, str)
     sig_toggle_draw = QtCore.pyqtSignal()
     sig_voiceprint_status = QtCore.pyqtSignal(bool, str)
+    sig_passthrough = QtCore.pyqtSignal(bool)
 
     def __init__(self, server_wss: str, token: str, overlay: QwenDiveOverlay):
         super().__init__()
@@ -1588,9 +1589,13 @@ class QwenDiveWorker(QtCore.QObject):
                                 self.abort_ev.clear()
 
                                 async def _run_exec(req_id=rid, actions=acts, sock=ws, mtg=mode_tag):
-                                    res = await asyncio.to_thread(
-                                        execute_action_batch, actions, self.abort_ev, self.subtasks, self.memory
-                                    )
+                                    self.sig_passthrough.emit(True)
+                                    try:
+                                        res = await asyncio.to_thread(
+                                            execute_action_batch, actions, self.abort_ev, self.subtasks, self.memory
+                                        )
+                                    finally:
+                                        self.sig_passthrough.emit(False)
                                     # Persist trace to local SQLite episodic memory
                                     try:
                                         fg = (res.get("win_ctx") or {}).get("foreground_title", "")
@@ -1791,6 +1796,7 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
         self.worker = worker
         self.overlay = overlay
         self._drag_pos: QtCore.QPoint | None = None
+        self._click_through = False
 
         self.setWindowTitle("QwenDive")
         self.setWindowFlags(QtCore.Qt.FramelessWindowHint | QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.Tool)
@@ -1868,6 +1874,7 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
         worker.sig_callout.connect(self.overlay.add_callout)
         worker.sig_approval.connect(self._on_approval)
         worker.sig_clear_approval.connect(self._hide_approval)
+        worker.sig_passthrough.connect(self.set_click_through)
         worker.sig_rms.connect(self._on_rms)
         worker.sig_ignored.connect(self._on_ignored)
         worker.sig_toggle_draw.connect(self.toggle_draw_mode)
@@ -2038,6 +2045,24 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
         self._position_top_center()
         if self.worker.is_active:
             self.show()
+            self.raise_()
+
+    def set_click_through(self, enabled: bool) -> None:
+        """Let clicks pass through the floating head unit while actions run (it shadows the address bar)."""
+        enabled = bool(enabled)
+        if enabled == self._click_through:
+            return
+        self._click_through = enabled
+        was_visible = self.isVisible()
+        pos = self.pos()
+        flags = QtCore.Qt.FramelessWindowHint | QtCore.Qt.WindowStaysOnTopHint | QtCore.Qt.Tool
+        if enabled:
+            flags |= QtCore.Qt.WindowTransparentForInput
+        self.setWindowFlags(flags)
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, enabled)
+        if was_visible:
+            self.show()
+            self.move(pos)
             self.raise_()
 
     def _sync_height_only(self):
