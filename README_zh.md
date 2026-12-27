@@ -53,7 +53,7 @@ QWENDIVE_VLLM_API_STYLE=openai
    - Linux：`pip install -r requirements-server.txt`，然后 `./server/scripts/start_gateway.sh 8151 127.0.0.1`
 4. Windows 客户端照常：`pip install -r requirements-client.txt`、`winget install Gyan.FFmpeg`、`python scripts/download_models.py`、`.\client\start_qwendive.bat`。
 
-说明：`QWENDIVE_VLLM_API_STYLE=openai` 会去掉 vLLM 专用的 `chat_template_kwargs` / `reasoning_effort`，改用顶层 `enable_thinking: false` 关闭思考，并给 JSON Schema 补上 `strict: true`。`qwen4-35b-a3b` 的 JSON Schema 模式不严格约束结构（仍返回合法 JSON）；需要严格 schema 可换 `qwen4-max` 等支持的模型。走云端时，屏幕截图和指令上下文会发给模型服务商。
+说明：`QWENDIVE_VLLM_API_STYLE=openai` 会去掉 vLLM 专用的 `chat_template_kwargs` / `reasoning_effort`，改用顶层 `enable_thinking: false` 关闭思考，并给 JSON Schema 补上 `strict: true`。`qwen4-35b-a3b` 的 JSON Schema 模式不严格约束结构（仍返回合法 JSON）；需要严格 schema 可换 `qwen4-max` 等支持的模型。走云端时，屏幕截图和指令上下文会发给模型服务商。用 DeepSeek（含经 OpenAI 兼容路由转发的 DeepSeek V4.1 Flash 等视觉型号）时把 `QWENDIVE_VLLM_API_STYLE` 改成 `deepseek`，通过 `reasoning_effort: none` 关闭思考。
 
 ### 方案 B：自建 vLLM 服务端（Linux GPU）
 

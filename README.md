@@ -53,7 +53,7 @@ QWENDIVE_VLLM_API_STYLE=openai
    - Linux: `pip install -r requirements-server.txt`, then `./server/scripts/start_gateway.sh 8151 127.0.0.1`
 4. Set up the Windows client as usual.
 
-`QWENDIVE_VLLM_API_STYLE=openai` drops the vLLM-only `chat_template_kwargs` / `reasoning_effort` fields, disables thinking through top-level `enable_thinking: false`, and marks JSON schemas `strict: true`. `qwen4-35b-a3b` returns valid JSON but does not enforce the schema; pick a schema-capable model such as `qwen4-max` if you need strict enforcement. With a hosted API, screen frames and command context are sent to that provider.
+`QWENDIVE_VLLM_API_STYLE=openai` drops the vLLM-only `chat_template_kwargs` / `reasoning_effort` fields, disables thinking through top-level `enable_thinking: false`, and marks JSON schemas `strict: true`. `qwen4-35b-a3b` returns valid JSON but does not enforce the schema; pick a schema-capable model such as `qwen4-max` if you need strict enforcement. With a hosted API, screen frames and command context are sent to that provider. For DeepSeek models (including vision-capable DeepSeek V4.1 Flash behind an OpenAI-compatible router), use `QWENDIVE_VLLM_API_STYLE=deepseek`, which disables thinking through `reasoning_effort: none`.
 
 ### Option B: self-hosted vLLM server (Linux GPU)
 

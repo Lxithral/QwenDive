@@ -89,3 +89,19 @@ class LLMCompatTests(unittest.TestCase):
     def test_openai_style_without_response_format(self):
         adapted = adapt_chat_payload({"model": "qwen4-35b-a3b", "stream": False}, "openai")
         self.assertEqual(adapted, {"model": "qwen4-35b-a3b", "stream": False, "enable_thinking": False})
+
+    def test_deepseek_style_disables_thinking_with_reasoning_effort(self):
+        payload = {
+            "model": "workbuddy/deepseek-v4.1-flash",
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning_effort": "high",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "qwendive_step", "schema": {"type": "object"}},
+            },
+        }
+        adapted = adapt_chat_payload(payload, "deepseek")
+        self.assertEqual(adapted["reasoning_effort"], "none")
+        self.assertNotIn("enable_thinking", adapted)
+        self.assertNotIn("chat_template_kwargs", adapted)
+        self.assertIs(adapted["response_format"]["json_schema"]["strict"], True)
