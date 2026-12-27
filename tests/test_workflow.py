@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from client.config import ROOT, resolve_models_dir
-from client.audio_devices import list_input_devices, load_input_device, save_input_device
+from client.audio_devices import list_clean_input_devices, list_input_devices, load_input_device, save_input_device
 from server.action_norm import normalize_planner_actions, uia_to_pixel
 from server.approval import contains_sensitive_command, voice_decision
 from server.lessons import add_lesson, load_lessons
@@ -197,3 +197,22 @@ class AudioDeviceTests(unittest.TestCase):
             self.assertEqual(load_input_device(path), 5)
             save_input_device(None, "", path)
             self.assertIsNone(load_input_device(path))
+
+    def test_clean_list_default_plus_unique_wasapi_endpoints(self):
+        devices = [
+            {"name": "默认 MME", "max_input_channels": 1, "hostapi": 0},
+            {"name": "麦克风 (Steam Streaming Microphone)", "max_input_channels": 1, "hostapi": 1},
+            {"name": "阵列麦克风 (AMD Audio Device)", "max_input_channels": 2, "hostapi": 1},
+            {"name": "阵列麦克风 (AMD Audio Device)", "max_input_channels": 1, "hostapi": 0},
+            {"name": "立体声混音", "max_input_channels": 2, "hostapi": 0},
+            {"name": "扬声器", "max_input_channels": 0, "hostapi": 1},
+        ]
+        host_apis = [{"name": "MME"}, {"name": "Windows WASAPI"}]
+        self.assertEqual(
+            list_clean_input_devices(devices, host_apis),
+            [
+                {"key": "default", "label": "默认麦克风", "device": None, "name": "默认麦克风"},
+                {"key": "dev:1", "label": "麦克风 (Steam Streaming Microphone)", "device": 1, "name": "麦克风 (Steam Streaming Microphone)"},
+                {"key": "dev:2", "label": "阵列麦克风 (AMD Audio Device)", "device": 2, "name": "阵列麦克风 (AMD Audio Device)"},
+            ],
+        )

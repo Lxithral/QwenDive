@@ -47,7 +47,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from edge_audio import LocalSenseVoiceEngine, LocalSileroVAD
-from audio_devices import list_input_devices, load_input_device, save_input_device
+from audio_devices import list_clean_input_devices, load_input_device, save_input_device
 from local_shortcuts import launch_known_app, try_execute_local_shortcut
 from memory_store import LocalMemoryStore
 from subtask_runner import BackgroundSubtaskRunner
@@ -135,6 +135,19 @@ def get_cursor_pos() -> tuple[int, int]:
     pt = wt.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
     return int(pt.x), int(pt.y)
+
+
+def _wasapi_extra(device: int | None):
+    """WASAPI shared-mode endpoints need auto_convert to accept 16 kHz capture."""
+    try:
+        if device is not None:
+            dev = sd.query_devices(device)
+            api = sd.query_hostapis(dev["hostapi"])
+            if "WASAPI" in str(api.get("name", "")).upper():
+                return sd.WasapiSettings(auto_convert=True)
+    except Exception:
+        pass
+    return None
 
 
 def is_failsafe_corner() -> bool:
@@ -1086,8 +1099,9 @@ class QwenDiveWorker(QtCore.QObject):
         if saved is None:
             return None
         try:
-            if int(sd.query_devices(saved).get("max_input_channels", 0)) >= 1:
-                return saved
+            for item in list_clean_input_devices(sd.query_devices(), sd.query_hostapis()):
+                if item["device"] == saved:
+                    return saved
         except Exception:
             pass
         return None
@@ -1427,7 +1441,7 @@ class QwenDiveWorker(QtCore.QObject):
 
             try:
                 self._mic_reopen.clear()
-                with sd.InputStream(device=self.input_device, samplerate=16000, channels=1, dtype="int16", blocksize=512, callback=_cb):
+                with sd.InputStream(device=self.input_device, samplerate=16000, channels=1, dtype="int16", blocksize=512, callback=_cb, extra_settings=_wasapi_extra(self.input_device)):
                     self.mic_stream_open = True
                     while not self._stop_all and self.session_active.is_set():
                         if self._mic_reopen.is_set():
@@ -1744,7 +1758,7 @@ class _MicLevelMonitor:
                 f = indata[:, 0].astype(np.float32) / 32768.0
                 self.rms = float(np.sqrt(np.mean(f * f) + 1e-12))
 
-            stream = sd.InputStream(device=device, samplerate=16000, channels=1, dtype="int16", blocksize=512, callback=_cb)
+            stream = sd.InputStream(device=device, samplerate=16000, channels=1, dtype="int16", blocksize=512, callback=_cb, extra_settings=_wasapi_extra(device))
             stream.start()
             self._stream = stream
             self.error = ""
@@ -1763,6 +1777,61 @@ class _MicLevelMonitor:
         self.rms = 0.0
 
 
+class _ClickHeader(QtWidgets.QFrame):
+    clicked = QtCore.pyqtSignal()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == QtCore.Qt.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(ev)
+
+
+class _MicDeviceRow(QtWidgets.QFrame):
+    clicked = QtCore.pyqtSignal(str)
+
+    def __init__(self, key: str, label: str):
+        super().__init__()
+        self.key = key
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+        self.setFixedHeight(36)
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(12, 0, 12, 0)
+        lay.setSpacing(10)
+        self.dot = QtWidgets.QLabel()
+        self.dot.setFixedSize(12, 12)
+        lay.addWidget(self.dot)
+        self.name_lbl = QtWidgets.QLabel(label)
+        self.name_lbl.setStyleSheet("font: 13px 'Microsoft YaHei UI'; color: #0d0d0f; background: transparent; border: none;")
+        self.name_lbl.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        lay.addWidget(self.name_lbl, 1)
+        self.meter = QtWidgets.QProgressBar()
+        self.meter.setRange(0, 100)
+        self.meter.setValue(0)
+        self.meter.setTextVisible(False)
+        self.meter.setFixedSize(84, 6)
+        self.meter.setStyleSheet(
+            "QProgressBar { background:#e7e7ec; border:none; border-radius:3px; }"
+            "QProgressBar::chunk { border-radius:3px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #57c777, stop:0.68 #d6cf4b, stop:1 #ef6a5d); }"
+        )
+        lay.addWidget(self.meter)
+        self.selected = False
+        self.set_selected(False)
+
+    def set_selected(self, selected: bool) -> None:
+        self.selected = bool(selected)
+        if self.selected:
+            self.setStyleSheet("QFrame { background:#f4f4f6; border:1.5px solid #16161a; border-radius:9px; }")
+            self.dot.setStyleSheet("background:#0d0d0f; border:2.5px solid #d9d9de; border-radius:6px;")
+        else:
+            self.setStyleSheet("QFrame { background:#fafafa; border:1px solid #e6e6ea; border-radius:9px; }")
+            self.dot.setStyleSheet("background:#c4c4cb; border:none; border-radius:6px;")
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == QtCore.Qt.LeftButton:
+            self.clicked.emit(self.key)
+        super().mouseReleaseEvent(ev)
+
+
 class QwenDiveConsole(QtWidgets.QWidget):
     def __init__(
         self,
@@ -1777,89 +1846,109 @@ class QwenDiveConsole(QtWidgets.QWidget):
         super().__init__()
         self._on_mic_changed = on_mic_changed
         self._get_mic_device = get_mic_device
-        self._populating = False
-        self._monitor = _MicLevelMonitor()
-        self.setWindowTitle("QwenDive (千跃) · 后台控制台")
+        self._mic_items: list[dict] = []
+        self._device_rows: dict[str, _MicDeviceRow] = {}
+        self._monitors: dict[str, _MicLevelMonitor] = {}
+        self._selected_key = "default"
+        self.setObjectName("qdc")
+        self.setWindowTitle("QwenDive (千跃) · 控制面板")
         self.setWindowIcon(make_qwendive_tray_icon(False))
-        self.resize(640, 380)
+        self.resize(620, 540)
         self.setStyleSheet(
-            "QWidget { background: #0B0F19; color: #E2E8F0; font-family: 'Microsoft YaHei UI'; }"
-            "QPlainTextEdit { background: #111827; color: #CBD5E1; border: 1px solid #1E293B; border-radius: 8px; padding: 6px; font: 12px 'Consolas'; }"
-            "QPushButton { background: #1E293B; color: #F8FAFC; border: 1px solid #334155; border-radius: 8px; padding: 6px 11px; font: 600 11.5px 'Microsoft YaHei UI'; }"
-            "QPushButton:hover { background: #334155; }"
+            "#qdc { background: #f1f1f3; }"
+            "QLabel { background: transparent; border: none; font-family: 'Microsoft YaHei UI'; }"
+            "QPlainTextEdit { background: #ffffff; color: #3f3f46; border: 1px solid #e6e6ea; border-radius: 10px; padding: 6px; font: 11.5px 'Consolas'; }"
+            "QPushButton { background: #ffffff; color: #0d0d0f; border: 1px solid #e0e0e5; border-radius: 9px; padding: 7px 12px; font: 600 12px 'Microsoft YaHei UI'; }"
+            "QPushButton:hover { background: #f4f4f6; }"
+            "QComboBox { background: #ffffff; color: #0d0d0f; border: 1px solid #e0e0e5; border-radius: 9px; padding: 6px 10px; font: 13px 'Microsoft YaHei UI'; }"
+            "QComboBox QAbstractItemView { background: #ffffff; color: #0d0d0f; selection-background-color: #ececf0; border: 1px solid #e0e0e5; }"
         )
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
 
         top = QtWidgets.QHBoxLayout()
-        hdr = QtWidgets.QLabel("QwenDive (千跃) · 端侧声纹 + 全双工桌面副驾驶")
-        hdr.setStyleSheet("font: 700 13.5px 'Microsoft YaHei UI'; color: #38BDF8;")
-        self.badge = QtWidgets.QLabel("● 待机中 (已关麦/已关屏)")
-        self.badge.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #94A3B8;")
+        hdr = QtWidgets.QLabel("QwenDive (千跃)")
+        hdr.setStyleSheet("font: 700 16px 'Microsoft YaHei UI'; color: #0d0d0f;")
+        self.badge = QtWidgets.QLabel("● 待机中")
+        self.badge.setStyleSheet("font: 600 12px 'Microsoft YaHei UI'; color: #8c8c94;")
         top.addWidget(hdr)
         top.addStretch(1)
         top.addWidget(self.badge)
         lay.addLayout(top)
 
         self.sub_info = QtWidgets.QLabel("端侧引擎：SenseVoice-int8 · CAM++ 声纹锁 · UIA 控件树 · 本地 SQLite 记忆")
-        self.sub_info.setStyleSheet("font: 11px 'Microsoft YaHei UI'; color: #64748B;")
+        self.sub_info.setStyleSheet("font: 11px 'Microsoft YaHei UI'; color: #8c8c94;")
         lay.addWidget(self.sub_info)
 
-        mic_row = QtWidgets.QHBoxLayout()
-        mic_row.setSpacing(6)
-        mic_lbl = QtWidgets.QLabel("🎤 麦克风")
-        mic_lbl.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #94A3B8;")
-        self.mic_combo = QtWidgets.QComboBox()
-        self.mic_combo.setMinimumWidth(330)
-        self.mic_combo.setStyleSheet(
-            "QComboBox { background:#111827; color:#E2E8F0; border:1px solid #334155; border-radius:6px; padding:3px 8px; font:11.5px 'Microsoft YaHei UI'; }"
-            "QComboBox QAbstractItemView { background:#111827; color:#E2E8F0; selection-background-color:#1E293B; }"
+        self.device_card = QtWidgets.QFrame()
+        self.device_card.setObjectName("deviceCard")
+        self.device_card.setStyleSheet(
+            "#deviceCard { background: #ffffff; border: 1px solid #e6e6ea; border-radius: 12px; }"
         )
-        self.mic_combo.currentIndexChanged.connect(self._on_mic_selected)
-        self.mic_refresh_btn = QtWidgets.QPushButton("🔄")
-        self.mic_refresh_btn.setToolTip("刷新麦克风列表")
-        self.mic_refresh_btn.clicked.connect(self._populate_mics)
-        self.mic_meter = QtWidgets.QProgressBar()
-        self.mic_meter.setRange(0, 100)
-        self.mic_meter.setValue(0)
-        self.mic_meter.setTextVisible(False)
-        self.mic_meter.setFixedWidth(170)
-        self.mic_meter.setFixedHeight(12)
-        self.mic_meter.setStyleSheet(
-            "QProgressBar { background:#111827; border:1px solid #334155; border-radius:6px; }"
-            "QProgressBar::chunk { background:#22C55E; border-radius:5px; }"
-        )
-        self.mic_db_lbl = QtWidgets.QLabel("-∞ dB")
-        self.mic_db_lbl.setFixedWidth(52)
-        self.mic_db_lbl.setStyleSheet("font: 10.5px 'Consolas'; color:#64748B;")
-        mic_row.addWidget(mic_lbl)
-        mic_row.addWidget(self.mic_combo, 1)
-        mic_row.addWidget(self.mic_refresh_btn)
-        mic_row.addWidget(self.mic_meter)
-        mic_row.addWidget(self.mic_db_lbl)
-        lay.insertLayout(2, mic_row)
+        card_lay = QtWidgets.QVBoxLayout(self.device_card)
+        card_lay.setContentsMargins(14, 10, 14, 14)
+        card_lay.setSpacing(8)
+
+        self.dev_header = _ClickHeader()
+        self.dev_header.setCursor(QtCore.Qt.PointingHandCursor)
+        dh = QtWidgets.QHBoxLayout(self.dev_header)
+        dh.setContentsMargins(0, 2, 0, 2)
+        dh.setSpacing(6)
+        dh_title = QtWidgets.QLabel("音源 / 设备")
+        dh_title.setStyleSheet("font: 700 13.5px 'Microsoft YaHei UI'; color: #0d0d0f;")
+        self.dev_chevron = QtWidgets.QLabel("⌄")
+        self.dev_chevron.setStyleSheet("font: 700 14px 'Segoe UI'; color: #6b6b73;")
+        dh.addWidget(dh_title)
+        dh.addStretch(1)
+        dh.addWidget(self.dev_chevron)
+        self.dev_header.clicked.connect(self._toggle_device_body)
+        card_lay.addWidget(self.dev_header)
+
+        self.dev_body = QtWidgets.QWidget()
+        self.dev_body.setObjectName("devBody")
+        self.dev_body.setStyleSheet("#devBody { background: transparent; border: none; }")
+        db = QtWidgets.QVBoxLayout(self.dev_body)
+        db.setContentsMargins(0, 2, 0, 0)
+        db.setSpacing(6)
+
+        src_lbl = QtWidgets.QLabel("音源")
+        src_lbl.setStyleSheet("font: 12px 'Microsoft YaHei UI'; color: #58585e;")
+        db.addWidget(src_lbl)
+        self.source_combo = QtWidgets.QComboBox()
+        self.source_combo.addItem("麦克风")
+        db.addWidget(self.source_combo)
+
+        in_lbl = QtWidgets.QLabel("输入设备")
+        in_lbl.setStyleSheet("font: 12px 'Microsoft YaHei UI'; color: #58585e;")
+        db.addWidget(in_lbl)
+        self.device_list_layout = QtWidgets.QVBoxLayout()
+        self.device_list_layout.setSpacing(6)
+        db.addLayout(self.device_list_layout)
+        card_lay.addWidget(self.dev_body)
+        lay.addWidget(self.device_card)
 
         self.log_box = QtWidgets.QPlainTextEdit()
         self.log_box.setReadOnly(True)
         lay.addWidget(self.log_box, 1)
 
         row = QtWidgets.QHBoxLayout()
-        self.btn_toggle = QtWidgets.QPushButton("🎙️ 唤醒 QwenDive")
-        self.btn_toggle.setStyleSheet("background:#0284C7; color:#FFFFFF; border:none; border-radius:8px; padding:6px 13px; font:600 12px 'Microsoft YaHei UI';")
+        row.setSpacing(8)
+        self.btn_toggle = QtWidgets.QPushButton("唤醒 QwenDive")
+        self.btn_toggle.setStyleSheet("background:#0d0d0f; color:#ffffff; border:none; border-radius:9px; padding:7px 14px; font:600 12px 'Microsoft YaHei UI';")
         self.btn_toggle.clicked.connect(on_toggle_active)
 
-        self.btn_vp = QtWidgets.QPushButton("🔇 语音回复:关(默认)")
+        self.btn_vp = QtWidgets.QPushButton("语音回复：关")
         self.btn_vp.clicked.connect(on_enroll_vp)
 
-        btn_draw = QtWidgets.QPushButton("✏️ 屏幕画笔 (Alt+D)")
+        btn_draw = QtWidgets.QPushButton("屏幕画笔 (Alt+D)")
         btn_draw.clicked.connect(on_toggle_draw)
 
-        btn_center = QtWidgets.QPushButton("🎯 居中")
+        btn_center = QtWidgets.QPushButton("居中")
         btn_center.clicked.connect(on_recenter)
 
-        btn_quit = QtWidgets.QPushButton("✕ 退出")
-        btn_quit.setStyleSheet("background:#DC2626; color:#FFFFFF; border:none; border-radius:8px; padding:6px 12px; font:600 12px 'Microsoft YaHei UI';")
+        btn_quit = QtWidgets.QPushButton("退出")
+        btn_quit.setStyleSheet("background:#ffffff; color:#d92d20; border:1px solid #f0c9c4; border-radius:9px; padding:7px 12px; font:600 12px 'Microsoft YaHei UI';")
         btn_quit.clicked.connect(on_quit)
 
         for b in (self.btn_toggle, self.btn_vp, btn_draw, btn_center, btn_quit):
@@ -1870,75 +1959,91 @@ class QwenDiveConsole(QtWidgets.QWidget):
         self._meter_timer.timeout.connect(self._update_meter)
         self._meter_timer.start(90)
 
+    def _toggle_device_body(self):
+        self.dev_body.setVisible(not self.dev_body.isVisible())
+        self.dev_chevron.setText("⌄" if self.dev_body.isVisible() else "›")
+
     def _populate_mics(self):
         try:
-            items = list_input_devices(sd.query_devices(), sd.query_hostapis())
+            items = list_clean_input_devices(sd.query_devices(), sd.query_hostapis())
         except Exception as exc:
-            items = []
+            items = [{"key": "default", "label": "默认麦克风", "device": None, "name": "默认麦克风"}]
             self.append_log(f"麦克风列表读取失败：{exc}")
+        self._mic_items = items
         current = None
         if self._get_mic_device is not None:
             try:
                 current = self._get_mic_device()
             except Exception:
                 current = None
-        if current is None:
-            try:
-                current = int(sd.default.device[0])
-            except Exception:
-                current = None
-        self._populating = True
-        self.mic_combo.clear()
-        for item in items:
-            self.mic_combo.addItem(item["label"], item["index"])
-        pos = self.mic_combo.findData(current) if current is not None else -1
-        if pos < 0 and self.mic_combo.count() > 0:
-            pos = 0
-        if pos >= 0:
-            self.mic_combo.setCurrentIndex(pos)
-        self._populating = False
-        self._restart_monitor()
+        selected_key = "default"
+        for it in items:
+            if it["device"] is not None and it["device"] == current:
+                selected_key = it["key"]
+        self._selected_key = selected_key
 
-    def _restart_monitor(self):
-        index = self.mic_combo.currentData()
-        self._monitor.start(int(index) if index is not None else None)
+        self._stop_monitors()
+        while self.device_list_layout.count():
+            item = self.device_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._device_rows = {}
+        for it in items:
+            row = _MicDeviceRow(it["key"], it["label"])
+            row.set_selected(it["key"] == selected_key)
+            row.clicked.connect(self._select_device_by_key)
+            self.device_list_layout.addWidget(row)
+            self._device_rows[it["key"]] = row
+        self._start_monitors()
 
-    def _on_mic_selected(self, _pos: int):
-        if self._populating:
+    def _stop_monitors(self):
+        for mon in self._monitors.values():
+            mon.stop()
+        self._monitors = {}
+
+    def _start_monitors(self):
+        for it in self._mic_items:
+            mon = _MicLevelMonitor()
+            mon.start(it["device"])
+            self._monitors[it["key"]] = mon
+
+    def _select_device_by_key(self, key: str):
+        target = None
+        for it in self._mic_items:
+            if it["key"] == key:
+                target = it
+                break
+        if target is None:
             return
-        index = self.mic_combo.currentData()
-        if index is None:
-            return
-        self._restart_monitor()
+        self._selected_key = key
+        for k, row in self._device_rows.items():
+            row.set_selected(k == key)
         if self._on_mic_changed is not None:
-            self._on_mic_changed(int(index), self.mic_combo.currentText())
+            self._on_mic_changed(target["device"], target["label"])
 
     def _update_meter(self):
         if not self.isVisible():
             return
-        if self._monitor.error:
-            self.mic_meter.setValue(0)
-            self.mic_db_lbl.setText("不可用")
-            self.mic_db_lbl.setToolTip(self._monitor.error)
-            return
-        rms = max(0.0, float(self._monitor.rms))
-        self.mic_meter.setValue(max(0, min(100, int(math.sqrt(rms) * 320))))
-        if rms < 1e-5:
-            self.mic_db_lbl.setText("-∞ dB")
-        else:
-            self.mic_db_lbl.setText(f"{20.0 * math.log10(rms):.0f} dB")
+        for key, row in self._device_rows.items():
+            mon = self._monitors.get(key)
+            if mon is None or mon.error:
+                row.meter.setValue(0)
+                continue
+            rms = max(0.0, float(mon.rms))
+            row.meter.setValue(max(0, min(100, int(math.sqrt(rms) * 320))))
 
     def set_active_ui(self, active: bool):
         if active:
-            self.badge.setText("● 已唤醒 (本地语音+2卡大脑)")
-            self.badge.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #34D399;")
-            self.btn_toggle.setText("💤 休眠关麦")
-            self.btn_toggle.setStyleSheet("background:#475569; color:#FFFFFF; border:none; border-radius:8px; padding:6px 13px; font:600 12px 'Microsoft YaHei UI';")
+            self.badge.setText("● 已唤醒 (语音 + 大脑就绪)")
+            self.badge.setStyleSheet("font: 600 12px 'Microsoft YaHei UI'; color: #1a7f37;")
+            self.btn_toggle.setText("休眠关麦")
+            self.btn_toggle.setStyleSheet("background:#f1f1f3; color:#0d0d0f; border:1px solid #d9d9de; border-radius:9px; padding:7px 14px; font:600 12px 'Microsoft YaHei UI';")
         else:
-            self.badge.setText("● 待机中 (已关麦/已关屏)")
-            self.badge.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #94A3B8;")
-            self.btn_toggle.setText("🎙️ 唤醒 QwenDive")
-            self.btn_toggle.setStyleSheet("background:#0284C7; color:#FFFFFF; border:none; border-radius:8px; padding:6px 13px; font:600 12px 'Microsoft YaHei UI';")
+            self.badge.setText("● 待机中")
+            self.badge.setStyleSheet("font: 600 12px 'Microsoft YaHei UI'; color: #8c8c94;")
+            self.btn_toggle.setText("唤醒 QwenDive")
+            self.btn_toggle.setStyleSheet("background:#0d0d0f; color:#ffffff; border:none; border-radius:9px; padding:7px 14px; font:600 12px 'Microsoft YaHei UI';")
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -1947,8 +2052,9 @@ class QwenDiveConsole(QtWidgets.QWidget):
 
     def hideEvent(self, ev):
         super().hideEvent(ev)
-        self._monitor.stop()
-        self.mic_meter.setValue(0)
+        self._stop_monitors()
+        for row in self._device_rows.values():
+            row.meter.setValue(0)
 
     def closeEvent(self, ev):
         ev.ignore()
@@ -2103,7 +2209,7 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
         self._tray_tts_act.setText(
             "🔊 语音播报：已开启 (点此切回静音)" if self.worker.voice_reply_enabled else "🔇 语音播报：已关闭(默认不说话 · 点此开启)"
         )
-        self.console.btn_vp.setText("🔊 语音回复:开" if self.worker.voice_reply_enabled else "🔇 语音回复:关(默认)")
+        self.console.btn_vp.setText("语音回复：开" if self.worker.voice_reply_enabled else "语音回复：关")
         self._refresh_sub_info()
         self.console.append_log("🔊 已开启 QwenDive 语音播报。" if self.worker.voice_reply_enabled else "🔇 已切回默认静音模式（QwenDive 不说话，仅文字+动作）。")
 
@@ -2371,6 +2477,10 @@ def main() -> None:
     ap.add_argument("--wake", action="store_true", help="Wake immediately instead of starting in tray standby")
     args = ap.parse_args()
 
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("QwenDive.Desktop")
+    except Exception:
+        pass
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling, True)
     app = QtWidgets.QApplication(sys.argv)
     app.setWindowIcon(make_qwendive_tray_icon(active=False))
@@ -2388,12 +2498,6 @@ def main() -> None:
     else:
         overlay.hide()
         head.hide()
-        head.tray.showMessage(
-            "QwenDive (千跃) 已在右下角待机",
-            "默认已关麦关屏（0隐私占用）。左键单击右下角云朵图标唤醒，Alt+D 可屏幕红笔圈选。",
-            QtWidgets.QSystemTrayIcon.Information,
-            3500,
-        )
     sys.exit(app.exec_())
 
 
