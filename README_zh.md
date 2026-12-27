@@ -32,7 +32,30 @@ git clone https://github.com/SSS-Sunshine/QwenDive.git
 cd QwenDive
 ```
 
-### Linux 服务端
+### 方案 A：云端 API Key（不用自己部署 GPU）
+
+网关也可以直接调用托管的 OpenAI 兼容接口，例如 [Qwen Cloud](https://www.qwencloud.com) 的 `qwen4-35b-a3b`。API Key 只保存在网关侧的 `.env` 里，客户端仍然只用 `QWENDIVE_TOKEN` 连接网关。
+
+1. 在 [Qwen Cloud 控制台](https://home.qwencloud.com/api-keys) 创建 API Key（Key 按区域创建：新加坡用 `ap-southeast-1.maas.qwencloudapi.com`，北京用 `cn-beijing.maas.qwencloudapi.com`，不能混用）。
+2. 编辑 `.env`（单机运行时网关和客户端在同一台 Windows 上，可共用一份）：
+
+```ini
+QWENDIVE_SERVER=wss://127.0.0.1:8151/ws/skydive-native
+QWENDIVE_TOKEN=换成一个强随机串
+QWENDIVE_VLLM_URL=https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1
+QWENDIVE_VLLM_MODEL=qwen4-35b-a3b
+QWENDIVE_VLLM_API_KEY=sk-你的key
+QWENDIVE_VLLM_API_STYLE=openai
+```
+
+3. 只启动网关，不需要运行 `serve_qwen4_vlm.sh`：
+   - Windows：`pip install -r requirements-server.txt`，然后 `.\server\scripts\start_gateway.bat`
+   - Linux：`pip install -r requirements-server.txt`，然后 `./server/scripts/start_gateway.sh 8151 127.0.0.1`
+4. Windows 客户端照常：`pip install -r requirements-client.txt`、`winget install Gyan.FFmpeg`、`python scripts/download_models.py`、`.\client\start_qwendive.bat`。
+
+说明：`QWENDIVE_VLLM_API_STYLE=openai` 会去掉 vLLM 专用的 `chat_template_kwargs` / `reasoning_effort`，改用顶层 `enable_thinking: false` 关闭思考，并给 JSON Schema 补上 `strict: true`。`qwen4-35b-a3b` 的 JSON Schema 模式不严格约束结构（仍返回合法 JSON）；需要严格 schema 可换 `qwen4-max` 等支持的模型。走云端时，屏幕截图和指令上下文会发给模型服务商。
+
+### 方案 B：自建 vLLM 服务端（Linux GPU）
 
 单独安装支持 Qwen4 的 vLLM。启动脚本默认从 [Hugging Face](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) 加载权重，也可通过 `MODEL_PATH` 指定本地目录。
 
@@ -45,7 +68,7 @@ pip install -r requirements-server.txt
 ./server/scripts/start_gateway.sh 8151 0.0.0.0
 ```
 
-### Windows 10 / 11 · PowerShell
+### Windows 10 / 11 客户端 · PowerShell
 
 ```powershell
 Copy-Item .env.example .env

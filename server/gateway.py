@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse
 
 if __package__:
     from .approval import contains_sensitive_command, voice_decision
+    from .llm_compat import adapt_chat_payload, build_auth_headers
     from .voice_pipeline import (
         DualStreamingTTS,
         SenseVoiceASR,
@@ -43,6 +44,7 @@ if __package__:
     )
 else:
     from approval import contains_sensitive_command, voice_decision
+    from llm_compat import adapt_chat_payload, build_auth_headers
     from voice_pipeline import (
         DualStreamingTTS,
         SenseVoiceASR,
@@ -54,6 +56,9 @@ else:
 
 SYSTEM2_VLLM_URL = os.environ.get("QWENDIVE_VLLM_URL", "http://127.0.0.1:8145/v1").rstrip("/")
 SYSTEM2_MODEL = os.environ.get("QWENDIVE_VLLM_MODEL", "Qwen4-35B-A3B-FP8")
+VLLM_API_KEY = os.environ.get("QWENDIVE_VLLM_API_KEY", "")
+VLLM_API_STYLE = os.environ.get("QWENDIVE_VLLM_API_STYLE", "vllm").strip().lower() or "vllm"
+VLLM_HEADERS = build_auth_headers(VLLM_API_KEY)
 LAPTOP_AGENT_TOKEN = os.environ.get("QWENDIVE_TOKEN", os.environ.get("SKYDIVE_AGENT_TOKEN", "qwendive-dev-token"))
 
 app = FastAPI(title="QwenDive-Gateway", version="5.0.0")
@@ -354,7 +359,12 @@ async def _generate_real_screen_explanation(frame_b64: str, user_text: str, fg: 
         "chat_template_kwargs": {"enable_thinking": False},
     }
     try:
-        r = await _http.post(f"{SYSTEM2_VLLM_URL}/chat/completions", json=payload, timeout=18.0)
+        r = await _http.post(
+            f"{SYSTEM2_VLLM_URL}/chat/completions",
+            json=adapt_chat_payload(payload, VLLM_API_STYLE),
+            headers=VLLM_HEADERS,
+            timeout=18.0,
+        )
         r.raise_for_status()
         txt = (r.json()["choices"][0]["message"].get("content") or "").strip()
         return re.sub(r"[`*_#]+", "", txt)[:220]
@@ -441,7 +451,12 @@ async def _plan_skydive_windows_batch(
     }
     t0 = time.perf_counter()
     buf = ""
-    async with _http.stream("POST", f"{SYSTEM2_VLLM_URL}/chat/completions", json=payload) as resp:
+    async with _http.stream(
+        "POST",
+        f"{SYSTEM2_VLLM_URL}/chat/completions",
+        json=adapt_chat_payload(payload, VLLM_API_STYLE),
+        headers=VLLM_HEADERS,
+    ) as resp:
         resp.raise_for_status()
         async for line in resp.aiter_lines():
             if not line.startswith("data: "):
@@ -473,7 +488,7 @@ async def _plan_skydive_windows_batch(
 async def api_health():
     vlm_ok = False
     try:
-        r = await _http.get(f"{SYSTEM2_VLLM_URL}/models", timeout=2.0)
+        r = await _http.get(f"{SYSTEM2_VLLM_URL}/models", headers=VLLM_HEADERS, timeout=2.0)
         vlm_ok = r.status_code == 200
     except Exception:
         pass
@@ -487,6 +502,8 @@ async def api_health():
             "asr_mode": "edge_sensevoice_int8 + cam++_voiceprint" if CPU_GATEWAY_ONLY else (_asr.backend_name if _asr else "initializing"),
             "vlm_url": SYSTEM2_VLLM_URL,
             "vlm_model": SYSTEM2_MODEL,
+            "vlm_api_style": VLLM_API_STYLE,
+            "vlm_auth": "bearer" if VLLM_API_KEY else "none",
             "vlm_ok": vlm_ok,
             "nat_port_required": "8151/TCP (HTTPS + WSS)",
         }

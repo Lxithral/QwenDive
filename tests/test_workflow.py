@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from client.config import ROOT, resolve_models_dir
 from server.approval import contains_sensitive_command, voice_decision
+from server.llm_compat import adapt_chat_payload, build_auth_headers
 
 
 class ApprovalTests(unittest.TestCase):
@@ -49,3 +50,42 @@ class LauncherTests(unittest.TestCase):
             start.assert_called_once_with("ms-settings:")
             self.assertFalse(launch_known_app("unknown window"))
             spawn.assert_called_once()
+
+
+class LLMCompatTests(unittest.TestCase):
+    def test_auth_header_only_when_key_is_set(self):
+        self.assertEqual(build_auth_headers(""), {})
+        self.assertEqual(build_auth_headers("  "), {})
+        self.assertEqual(build_auth_headers(" sk-test "), {"Authorization": "Bearer sk-test"})
+
+    def test_vllm_style_keeps_payload_unchanged(self):
+        payload = {
+            "model": "Qwen4-35B-A3B-FP8",
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning_effort": "none",
+        }
+        self.assertIs(adapt_chat_payload(payload, "vllm"), payload)
+
+    def test_openai_style_uses_top_level_enable_thinking_and_strict_schema(self):
+        payload = {
+            "model": "qwen4-35b-a3b",
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning_effort": "none",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "qwendive_step", "schema": {"type": "object"}},
+            },
+        }
+        adapted = adapt_chat_payload(payload, "openai")
+        self.assertIs(adapted["enable_thinking"], False)
+        self.assertNotIn("chat_template_kwargs", adapted)
+        self.assertNotIn("reasoning_effort", adapted)
+        self.assertIs(adapted["response_format"]["json_schema"]["strict"], True)
+        self.assertEqual(adapted["response_format"]["json_schema"]["name"], "qwendive_step")
+        # The caller's dictionary is left intact.
+        self.assertIn("chat_template_kwargs", payload)
+        self.assertNotIn("strict", payload["response_format"]["json_schema"])
+
+    def test_openai_style_without_response_format(self):
+        adapted = adapt_chat_payload({"model": "qwen4-35b-a3b", "stream": False}, "openai")
+        self.assertEqual(adapted, {"model": "qwen4-35b-a3b", "stream": False, "enable_thinking": False})

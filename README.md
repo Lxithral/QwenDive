@@ -32,7 +32,30 @@ git clone https://github.com/SSS-Sunshine/QwenDive.git
 cd QwenDive
 ```
 
-### Linux server
+### Option A: hosted API key (no GPU server)
+
+The gateway can also call a hosted OpenAI-compatible chat API, such as the `qwen4-35b-a3b` model on [Qwen Cloud](https://www.qwencloud.com). The API key lives only in `.env` on the gateway side; the client still connects with `QWENDIVE_TOKEN`.
+
+1. Create an API key in the [Qwen Cloud console](https://home.qwencloud.com/api-keys). Keys are region-specific: Singapore uses `ap-southeast-1.maas.qwencloudapi.com`, Beijing uses `cn-beijing.maas.qwencloudapi.com`.
+2. Edit `.env` (one file can serve both gateway and client when everything runs on one Windows laptop):
+
+```ini
+QWENDIVE_SERVER=wss://127.0.0.1:8151/ws/skydive-native
+QWENDIVE_TOKEN=change-me-to-a-strong-token
+QWENDIVE_VLLM_URL=https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1
+QWENDIVE_VLLM_MODEL=qwen4-35b-a3b
+QWENDIVE_VLLM_API_KEY=sk-your-key
+QWENDIVE_VLLM_API_STYLE=openai
+```
+
+3. Start only the gateway; skip `serve_qwen4_vlm.sh`:
+   - Windows: `pip install -r requirements-server.txt`, then `.\server\scripts\start_gateway.bat`
+   - Linux: `pip install -r requirements-server.txt`, then `./server/scripts/start_gateway.sh 8151 127.0.0.1`
+4. Set up the Windows client as usual.
+
+`QWENDIVE_VLLM_API_STYLE=openai` drops the vLLM-only `chat_template_kwargs` / `reasoning_effort` fields, disables thinking through top-level `enable_thinking: false`, and marks JSON schemas `strict: true`. `qwen4-35b-a3b` returns valid JSON but does not enforce the schema; pick a schema-capable model such as `qwen4-max` if you need strict enforcement. With a hosted API, screen frames and command context are sent to that provider.
+
+### Option B: self-hosted vLLM server (Linux GPU)
 
 Install a Qwen4-compatible vLLM separately. The launcher loads weights from [Hugging Face](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) by default. Set `MODEL_PATH` to use a local copy.
 
@@ -45,7 +68,7 @@ pip install -r requirements-server.txt
 ./server/scripts/start_gateway.sh 8151 0.0.0.0
 ```
 
-### Windows 10 / 11 · PowerShell
+### Windows 10 / 11 client · PowerShell
 
 ```powershell
 Copy-Item .env.example .env
