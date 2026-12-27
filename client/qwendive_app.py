@@ -1848,7 +1848,7 @@ class QwenDiveConsole(QtWidgets.QWidget):
         self._get_mic_device = get_mic_device
         self._mic_items: list[dict] = []
         self._device_rows: dict[str, _MicDeviceRow] = {}
-        self._monitors: dict[str, _MicLevelMonitor] = {}
+        self._monitor: _MicLevelMonitor | None = None
         self._selected_key = "default"
         self.setObjectName("qdc")
         self.setWindowTitle("QwenDive (千跃) · 控制面板")
@@ -1860,6 +1860,7 @@ class QwenDiveConsole(QtWidgets.QWidget):
             "QPlainTextEdit { background: #ffffff; color: #3f3f46; border: 1px solid #e6e6ea; border-radius: 10px; padding: 6px; font: 11.5px 'Consolas'; }"
             "QPushButton { background: #ffffff; color: #0d0d0f; border: 1px solid #e0e0e5; border-radius: 9px; padding: 7px 12px; font: 600 12px 'Microsoft YaHei UI'; }"
             "QPushButton:hover { background: #f4f4f6; }"
+            "QPushButton:checked { background: #0d0d0f; color: #ffffff; border: none; }"
             "QComboBox { background: #ffffff; color: #0d0d0f; border: 1px solid #e0e0e5; border-radius: 9px; padding: 6px 10px; font: 13px 'Microsoft YaHei UI'; }"
             "QComboBox QAbstractItemView { background: #ffffff; color: #0d0d0f; selection-background-color: #ececf0; border: 1px solid #e0e0e5; }"
         )
@@ -1919,9 +1920,18 @@ class QwenDiveConsole(QtWidgets.QWidget):
         self.source_combo.addItem("麦克风")
         db.addWidget(self.source_combo)
 
+        in_row = QtWidgets.QHBoxLayout()
         in_lbl = QtWidgets.QLabel("输入设备")
         in_lbl.setStyleSheet("font: 12px 'Microsoft YaHei UI'; color: #58585e;")
-        db.addWidget(in_lbl)
+        self.trial_btn = QtWidgets.QPushButton("试音")
+        self.trial_btn.setCheckable(True)
+        self.trial_btn.setToolTip("打开所选麦克风的实时电平（只监听当前选中的设备；关闭后不占用麦克风）")
+        self.trial_btn.setStyleSheet("QPushButton { padding: 2px 10px; font: 600 11px 'Microsoft YaHei UI'; border-radius: 7px; }")
+        self.trial_btn.toggled.connect(self._toggle_trial)
+        in_row.addWidget(in_lbl)
+        in_row.addStretch(1)
+        in_row.addWidget(self.trial_btn)
+        db.addLayout(in_row)
         self.device_list_layout = QtWidgets.QVBoxLayout()
         self.device_list_layout.setSpacing(6)
         db.addLayout(self.device_list_layout)
@@ -1982,7 +1992,7 @@ class QwenDiveConsole(QtWidgets.QWidget):
                 selected_key = it["key"]
         self._selected_key = selected_key
 
-        self._stop_monitors()
+        self._stop_monitor()
         while self.device_list_layout.count():
             item = self.device_list_layout.takeAt(0)
             w = item.widget()
@@ -1995,18 +2005,34 @@ class QwenDiveConsole(QtWidgets.QWidget):
             row.clicked.connect(self._select_device_by_key)
             self.device_list_layout.addWidget(row)
             self._device_rows[it["key"]] = row
-        self._start_monitors()
+        if self.trial_btn.isChecked():
+            self._start_monitor_for_selected()
 
-    def _stop_monitors(self):
-        for mon in self._monitors.values():
-            mon.stop()
-        self._monitors = {}
+    def _stop_monitor(self):
+        if self._monitor is not None:
+            self._monitor.stop()
+            self._monitor = None
+        for row in self._device_rows.values():
+            row.meter.setValue(0)
 
-    def _start_monitors(self):
+    def _start_monitor_for_selected(self):
+        self._stop_monitor()
+        target = None
         for it in self._mic_items:
-            mon = _MicLevelMonitor()
-            mon.start(it["device"])
-            self._monitors[it["key"]] = mon
+            if it["key"] == self._selected_key:
+                target = it
+                break
+        if target is None:
+            return
+        mon = _MicLevelMonitor()
+        mon.start(target["device"])
+        self._monitor = mon
+
+    def _toggle_trial(self, checked: bool):
+        if checked:
+            self._start_monitor_for_selected()
+        else:
+            self._stop_monitor()
 
     def _select_device_by_key(self, key: str):
         target = None
@@ -2021,17 +2047,19 @@ class QwenDiveConsole(QtWidgets.QWidget):
             row.set_selected(k == key)
         if self._on_mic_changed is not None:
             self._on_mic_changed(target["device"], target["label"])
+        if self.trial_btn.isChecked():
+            self._start_monitor_for_selected()
 
     def _update_meter(self):
         if not self.isVisible():
             return
+        mon = self._monitor
         for key, row in self._device_rows.items():
-            mon = self._monitors.get(key)
-            if mon is None or mon.error:
+            if key == self._selected_key and mon is not None and not mon.error:
+                rms = max(0.0, float(mon.rms))
+                row.meter.setValue(max(0, min(100, int(math.sqrt(rms) * 320))))
+            else:
                 row.meter.setValue(0)
-                continue
-            rms = max(0.0, float(mon.rms))
-            row.meter.setValue(max(0, min(100, int(math.sqrt(rms) * 320))))
 
     def set_active_ui(self, active: bool):
         if active:
@@ -2052,7 +2080,8 @@ class QwenDiveConsole(QtWidgets.QWidget):
 
     def hideEvent(self, ev):
         super().hideEvent(ev)
-        self._stop_monitors()
+        self.trial_btn.setChecked(False)
+        self._stop_monitor()
         for row in self._device_rows.values():
             row.meter.setValue(0)
 
