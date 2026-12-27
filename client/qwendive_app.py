@@ -1781,7 +1781,7 @@ class QwenDiveConsole(QtWidgets.QWidget):
         self._monitor = _MicLevelMonitor()
         self.setWindowTitle("QwenDive (千跃) · 后台控制台")
         self.setWindowIcon(make_qwendive_tray_icon(False))
-        self.resize(520, 350)
+        self.resize(640, 380)
         self.setStyleSheet(
             "QWidget { background: #0B0F19; color: #E2E8F0; font-family: 'Microsoft YaHei UI'; }"
             "QPlainTextEdit { background: #111827; color: #CBD5E1; border: 1px solid #1E293B; border-radius: 8px; padding: 6px; font: 12px 'Consolas'; }"
@@ -1811,7 +1811,7 @@ class QwenDiveConsole(QtWidgets.QWidget):
         mic_lbl = QtWidgets.QLabel("🎤 麦克风")
         mic_lbl.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #94A3B8;")
         self.mic_combo = QtWidgets.QComboBox()
-        self.mic_combo.setMinimumWidth(240)
+        self.mic_combo.setMinimumWidth(330)
         self.mic_combo.setStyleSheet(
             "QComboBox { background:#111827; color:#E2E8F0; border:1px solid #334155; border-radius:6px; padding:3px 8px; font:11.5px 'Microsoft YaHei UI'; }"
             "QComboBox QAbstractItemView { background:#111827; color:#E2E8F0; selection-background-color:#1E293B; }"
