@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from client.config import ROOT, resolve_models_dir
+from client.audio_devices import list_input_devices, load_input_device, save_input_device
 from server.action_norm import normalize_planner_actions, uia_to_pixel
 from server.approval import contains_sensitive_command, voice_decision
 from server.lessons import add_lesson, load_lessons
@@ -168,3 +169,31 @@ class LessonsTests(unittest.TestCase):
             lessons = load_lessons(path)
             self.assertEqual(len(lessons), 2)
             self.assertIn("打开B站直接用 bilibili.com", lessons)
+
+
+class AudioDeviceTests(unittest.TestCase):
+    def test_list_input_devices_filters_and_labels(self):
+        devices = [
+            {"name": "Speakers", "max_input_channels": 0, "hostapi": 0},
+            {"name": "USB Mic", "max_input_channels": 1, "hostapi": 1},
+            {"name": "Line In", "max_input_channels": 2, "hostapi": 0},
+        ]
+        host_apis = [{"name": "MME"}, {"name": "WASAPI"}]
+        self.assertEqual(
+            list_input_devices(devices, host_apis),
+            [
+                {"index": 1, "name": "USB Mic", "label": "1: USB Mic [WASAPI]"},
+                {"index": 2, "name": "Line In", "label": "2: Line In [MME]"},
+            ],
+        )
+
+    def test_input_device_roundtrip(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            self.assertIsNone(load_input_device(path))
+            save_input_device(5, "USB Mic", path)
+            self.assertEqual(load_input_device(path), 5)
+            save_input_device(None, "", path)
+            self.assertIsNone(load_input_device(path))

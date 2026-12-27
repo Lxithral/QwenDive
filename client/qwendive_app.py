@@ -47,6 +47,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from edge_audio import LocalSenseVoiceEngine, LocalSileroVAD
+from audio_devices import list_input_devices, load_input_device, save_input_device
 from local_shortcuts import launch_known_app, try_execute_local_shortcut
 from memory_store import LocalMemoryStore
 from subtask_runner import BackgroundSubtaskRunner
@@ -1068,6 +1069,8 @@ class QwenDiveWorker(QtCore.QObject):
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._video_loop: asyncio.AbstractEventLoop | None = None
         self.mic_stream_open = False
+        self.input_device: int | None = self._initial_input_device()
+        self._mic_reopen = threading.Event()
         self._asr_q: queue.Queue[tuple[np.ndarray, float]] = queue.Queue(maxsize=32)
 
         self.memory = LocalMemoryStore()
@@ -1076,6 +1079,22 @@ class QwenDiveWorker(QtCore.QObject):
         self.speaker = InstantWindowsSpeaker(self._on_speaker_state)
         self.subtasks = BackgroundSubtaskRunner(self._on_subtask_done)
         self._last_user_text = ""
+
+    @staticmethod
+    def _initial_input_device() -> int | None:
+        saved = load_input_device()
+        if saved is None:
+            return None
+        try:
+            if int(sd.query_devices(saved).get("max_input_channels", 0)) >= 1:
+                return saved
+        except Exception:
+            pass
+        return None
+
+    def set_input_device(self, index: int | None) -> None:
+        self.input_device = index
+        self._mic_reopen.set()
 
     def maybe_speak(self, text: str) -> None:
         """Speak aloud ONLY if user explicitly enabled voice replies; default is SILENT visual feedback!"""
@@ -1407,9 +1426,13 @@ class QwenDiveWorker(QtCore.QObject):
                     pre_roll.append(f32.copy())
 
             try:
-                with sd.InputStream(samplerate=16000, channels=1, dtype="int16", blocksize=512, callback=_cb):
+                self._mic_reopen.clear()
+                with sd.InputStream(device=self.input_device, samplerate=16000, channels=1, dtype="int16", blocksize=512, callback=_cb):
                     self.mic_stream_open = True
                     while not self._stop_all and self.session_active.is_set():
+                        if self._mic_reopen.is_set():
+                            self._mic_reopen.clear()
+                            break
                         time.sleep(0.08)
             except Exception as e:
                 self.sig_caption.emit(f"麦克风不可用: {e}")
@@ -1706,9 +1729,56 @@ def make_qwendive_tray_icon(active: bool = False) -> QtGui.QIcon:
 
 
 # ---- QwenDive Background Control & Telemetry Console ----
+class _MicLevelMonitor:
+    """Independent input stream used only by the control panel's mic-test meter."""
+
+    def __init__(self) -> None:
+        self._stream: Any = None
+        self.rms = 0.0
+        self.error = ""
+
+    def start(self, device: int | None) -> None:
+        self.stop()
+        try:
+            def _cb(indata, _frames, _t, _status):
+                f = indata[:, 0].astype(np.float32) / 32768.0
+                self.rms = float(np.sqrt(np.mean(f * f) + 1e-12))
+
+            stream = sd.InputStream(device=device, samplerate=16000, channels=1, dtype="int16", blocksize=512, callback=_cb)
+            stream.start()
+            self._stream = stream
+            self.error = ""
+        except Exception as exc:
+            self.error = str(exc)
+            self.rms = 0.0
+
+    def stop(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        self.rms = 0.0
+
+
 class QwenDiveConsole(QtWidgets.QWidget):
-    def __init__(self, on_toggle_active, on_enroll_vp, on_toggle_draw, on_recenter, on_quit):
+    def __init__(
+        self,
+        on_toggle_active,
+        on_enroll_vp,
+        on_toggle_draw,
+        on_recenter,
+        on_quit,
+        on_mic_changed=None,
+        get_mic_device=None,
+    ):
         super().__init__()
+        self._on_mic_changed = on_mic_changed
+        self._get_mic_device = get_mic_device
+        self._populating = False
+        self._monitor = _MicLevelMonitor()
         self.setWindowTitle("QwenDive (千跃) · 后台控制台")
         self.setWindowIcon(make_qwendive_tray_icon(False))
         self.resize(520, 350)
@@ -1736,6 +1806,40 @@ class QwenDiveConsole(QtWidgets.QWidget):
         self.sub_info.setStyleSheet("font: 11px 'Microsoft YaHei UI'; color: #64748B;")
         lay.addWidget(self.sub_info)
 
+        mic_row = QtWidgets.QHBoxLayout()
+        mic_row.setSpacing(6)
+        mic_lbl = QtWidgets.QLabel("🎤 麦克风")
+        mic_lbl.setStyleSheet("font: 600 11.5px 'Microsoft YaHei UI'; color: #94A3B8;")
+        self.mic_combo = QtWidgets.QComboBox()
+        self.mic_combo.setMinimumWidth(240)
+        self.mic_combo.setStyleSheet(
+            "QComboBox { background:#111827; color:#E2E8F0; border:1px solid #334155; border-radius:6px; padding:3px 8px; font:11.5px 'Microsoft YaHei UI'; }"
+            "QComboBox QAbstractItemView { background:#111827; color:#E2E8F0; selection-background-color:#1E293B; }"
+        )
+        self.mic_combo.currentIndexChanged.connect(self._on_mic_selected)
+        self.mic_refresh_btn = QtWidgets.QPushButton("🔄")
+        self.mic_refresh_btn.setToolTip("刷新麦克风列表")
+        self.mic_refresh_btn.clicked.connect(self._populate_mics)
+        self.mic_meter = QtWidgets.QProgressBar()
+        self.mic_meter.setRange(0, 100)
+        self.mic_meter.setValue(0)
+        self.mic_meter.setTextVisible(False)
+        self.mic_meter.setFixedWidth(170)
+        self.mic_meter.setFixedHeight(12)
+        self.mic_meter.setStyleSheet(
+            "QProgressBar { background:#111827; border:1px solid #334155; border-radius:6px; }"
+            "QProgressBar::chunk { background:#22C55E; border-radius:5px; }"
+        )
+        self.mic_db_lbl = QtWidgets.QLabel("-∞ dB")
+        self.mic_db_lbl.setFixedWidth(52)
+        self.mic_db_lbl.setStyleSheet("font: 10.5px 'Consolas'; color:#64748B;")
+        mic_row.addWidget(mic_lbl)
+        mic_row.addWidget(self.mic_combo, 1)
+        mic_row.addWidget(self.mic_refresh_btn)
+        mic_row.addWidget(self.mic_meter)
+        mic_row.addWidget(self.mic_db_lbl)
+        lay.insertLayout(2, mic_row)
+
         self.log_box = QtWidgets.QPlainTextEdit()
         self.log_box.setReadOnly(True)
         lay.addWidget(self.log_box, 1)
@@ -1762,6 +1866,68 @@ class QwenDiveConsole(QtWidgets.QWidget):
             row.addWidget(b)
         lay.addLayout(row)
 
+        self._meter_timer = QtCore.QTimer(self)
+        self._meter_timer.timeout.connect(self._update_meter)
+        self._meter_timer.start(90)
+
+    def _populate_mics(self):
+        try:
+            items = list_input_devices(sd.query_devices(), sd.query_hostapis())
+        except Exception as exc:
+            items = []
+            self.append_log(f"麦克风列表读取失败：{exc}")
+        current = None
+        if self._get_mic_device is not None:
+            try:
+                current = self._get_mic_device()
+            except Exception:
+                current = None
+        if current is None:
+            try:
+                current = int(sd.default.device[0])
+            except Exception:
+                current = None
+        self._populating = True
+        self.mic_combo.clear()
+        for item in items:
+            self.mic_combo.addItem(item["label"], item["index"])
+        pos = self.mic_combo.findData(current) if current is not None else -1
+        if pos < 0 and self.mic_combo.count() > 0:
+            pos = 0
+        if pos >= 0:
+            self.mic_combo.setCurrentIndex(pos)
+        self._populating = False
+        self._restart_monitor()
+
+    def _restart_monitor(self):
+        index = self.mic_combo.currentData()
+        self._monitor.start(int(index) if index is not None else None)
+
+    def _on_mic_selected(self, _pos: int):
+        if self._populating:
+            return
+        index = self.mic_combo.currentData()
+        if index is None:
+            return
+        self._restart_monitor()
+        if self._on_mic_changed is not None:
+            self._on_mic_changed(int(index), self.mic_combo.currentText())
+
+    def _update_meter(self):
+        if not self.isVisible():
+            return
+        if self._monitor.error:
+            self.mic_meter.setValue(0)
+            self.mic_db_lbl.setText("不可用")
+            self.mic_db_lbl.setToolTip(self._monitor.error)
+            return
+        rms = max(0.0, float(self._monitor.rms))
+        self.mic_meter.setValue(max(0, min(100, int(math.sqrt(rms) * 320))))
+        if rms < 1e-5:
+            self.mic_db_lbl.setText("-∞ dB")
+        else:
+            self.mic_db_lbl.setText(f"{20.0 * math.log10(rms):.0f} dB")
+
     def set_active_ui(self, active: bool):
         if active:
             self.badge.setText("● 已唤醒 (本地语音+2卡大脑)")
@@ -1777,6 +1943,12 @@ class QwenDiveConsole(QtWidgets.QWidget):
     def showEvent(self, ev):
         super().showEvent(ev)
         exclude_hwnd_from_capture(int(self.winId()))
+        self._populate_mics()
+
+    def hideEvent(self, ev):
+        super().hideEvent(ev)
+        self._monitor.stop()
+        self.mic_meter.setValue(0)
 
     def closeEvent(self, ev):
         ev.ignore()
@@ -1861,6 +2033,8 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
             self.toggle_draw_mode,
             self.recenter_top,
             self.quit_app,
+            on_mic_changed=self._on_mic_changed,
+            get_mic_device=lambda: self.worker.input_device,
         )
         self._icon_standby = make_qwendive_tray_icon(active=False)
         self._icon_active = make_qwendive_tray_icon(active=True)
@@ -1905,7 +2079,7 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
         self._tray_wake_act.triggered.connect(self.toggle_session)
         tmenu.addAction("✏️ 屏幕画笔圈选 (Alt+D)").triggered.connect(self.toggle_draw_mode)
         tmenu.addAction("🎯 悬浮球回顶部居中").triggered.connect(self.recenter_top)
-        tmenu.addAction("📊 打开后台控制台").triggered.connect(self._show_console)
+        tmenu.addAction("🖥️ 打开控制面板 (麦克风/日志)").triggered.connect(self._show_console)
         tmenu.addSeparator()
         self._tray_tts_act = tmenu.addAction("🔇 语音播报：已关闭(默认不说话 · 点此开启)")
         self._tray_tts_act.triggered.connect(self._toggle_voice_reply)
@@ -1988,6 +2162,11 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
         self.console.show()
         self.console.raise_()
         self.console.activateWindow()
+
+    def _on_mic_changed(self, index: int, name: str):
+        self.worker.set_input_device(index)
+        save_input_device(index, name)
+        self.console.append_log(f"🎤 已切换麦克风：{name}")
 
     def _cycle_listen_mode(self):
         order = ("smart", "wake", "always")
@@ -2096,7 +2275,7 @@ class QwenDiveHeadUnit(QtWidgets.QWidget):
         act_sleep = menu.addAction("💤 休眠回托盘 (关闭麦克风与录屏)")
         act_draw = menu.addAction("✏️ 屏幕红笔圈选 (Alt+D)")
         act_center = menu.addAction("🎯 回到顶部居中")
-        act_console = menu.addAction("📊 打开后台控制台")
+        act_console = menu.addAction("🖥️ 打开控制面板 (麦克风/日志)")
         menu.addSeparator()
         act_tts = menu.addAction("🔊 关闭语音播报(切回静音)" if self.worker.voice_reply_enabled else "🔇 开启语音播报(默认静音)")
         act_listen = menu.addAction(
@@ -2203,6 +2382,7 @@ def main() -> None:
     app.aboutToQuit.connect(worker.shutdown)
 
     worker.start()
+    head._show_console()
     if args.wake:
         head.set_session_active(True)
     else:
