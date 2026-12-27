@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from client.config import ROOT, resolve_models_dir
+from server.action_norm import normalize_planner_actions, uia_to_pixel
 from server.approval import contains_sensitive_command, voice_decision
 from server.llm_compat import adapt_chat_payload, build_auth_headers
 
@@ -105,3 +106,49 @@ class LLMCompatTests(unittest.TestCase):
         self.assertNotIn("enable_thinking", adapted)
         self.assertNotIn("chat_template_kwargs", adapted)
         self.assertIs(adapted["response_format"]["json_schema"]["strict"], True)
+
+
+class ActionNormTests(unittest.TestCase):
+    def test_uia_normalized_to_pixel(self):
+        self.assertEqual(uia_to_pixel(153, 1920), 294)
+        self.assertEqual(uia_to_pixel(111, 1080), 120)
+        self.assertEqual(uia_to_pixel(None, 1920), 0)
+
+    def test_pixel_click_is_converted_to_normalized(self):
+        actions = normalize_planner_actions([{"act": "click", "x": 294, "y": 120, "label": "点"}])
+        self.assertEqual(actions, [{"act": "click", "x": 153, "y": 111, "label": "点"}])
+
+    def test_type_text_is_recovered_from_shorthand_and_alt_fields(self):
+        actions = normalize_planner_actions(
+            [
+                {"type": "bilibili.com"},
+                {"act": "type", "content": "hello"},
+                {"act": "type", "text": "ok", "x": 960, "y": 540},
+            ]
+        )
+        self.assertEqual(actions[0], {"act": "type", "text": "bilibili.com"})
+        self.assertEqual(actions[1], {"act": "type", "content": "hello", "text": "hello"})
+        self.assertEqual(actions[2]["text"], "ok")
+        self.assertEqual((actions[2]["x"], actions[2]["y"]), (500, 500))
+
+    def test_empty_type_action_is_dropped(self):
+        actions = normalize_planner_actions(
+            [{"act": "type", "x": 391, "y": 69}, {"act": "hotkey", "keys": ["enter"]}]
+        )
+        self.assertEqual(actions, [{"act": "hotkey", "keys": ["enter"]}])
+
+    def test_shorthand_click_list_uses_pixel_conversion(self):
+        actions = normalize_planner_actions([{"click": [960, 540]}])
+        self.assertEqual(actions, [{"act": "click", "x": 500, "y": 500}])
+
+    def test_type_zero_coords_are_dropped_and_url_after_ctrl_l_gets_enter(self):
+        actions = normalize_planner_actions(
+            [
+                {"act": "hotkey", "keys": ["ctrl", "l"]},
+                {"act": "type", "text": "bilibili.com", "x": 0, "y": 0},
+            ]
+        )
+        self.assertEqual(actions[0], {"act": "hotkey", "keys": ["ctrl", "l"]})
+        self.assertEqual(actions[1]["text"], "bilibili.com")
+        self.assertNotIn("x", actions[1])
+        self.assertIs(actions[1]["press_enter"], True)

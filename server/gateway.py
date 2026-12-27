@@ -32,6 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 if __package__:
+    from .action_norm import ACTION_TYPES, normalize_planner_actions, uia_to_pixel
     from .approval import contains_sensitive_command, voice_decision
     from .llm_compat import adapt_chat_payload, build_auth_headers
     from .voice_pipeline import (
@@ -43,6 +44,7 @@ if __package__:
         is_in_call_app,
     )
 else:
+    from action_norm import ACTION_TYPES, normalize_planner_actions, uia_to_pixel
     from approval import contains_sensitive_command, voice_decision
     from llm_compat import adapt_chat_payload, build_auth_headers
     from voice_pipeline import (
@@ -181,12 +183,6 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
-# Keep schema decoding and shorthand normalization in sync.
-ACTION_TYPES = [
-    "focus_window", "open_app", "click", "double_click", "right_click", "type",
-    "hotkey", "scroll", "wait", "annotate", "callout", "bg_subtask", "recall_memory",
-]
-
 # Constrain the planner response to the desktop action schema.
 QWENDIVE_STEP_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -243,28 +239,29 @@ _SKYDIVE_SYSTEM_BASE = (
     "Follow the exact JSON schema strictly:\n"
     '- If NOT addressed to you: {"addressed":false,"reason":"简短原因","done":true,"sensitive":false,"speak":"","actions":[]}\n'
     '- If addressed to you: maintain a clear `plan` (2-4 concise milestones for multi-step goals), `completed` (finished milestones), `next_step` (what remains AFTER this step; "" ONLY when entire goal is visually complete!), `progress` (e.g. "1/3"), `done` (true ONLY when ALL milestones in `plan` are visually complete!), `sensitive`, `speak` (<=24字极简状态, empty "" during intermediate steps), and `actions`.\n'
-    "Valid action objects (normalized coords 0..1000 — prefer exact UIA coordinates when matching UIA controls are listed!):\n"
+    "Valid action objects (x,y are PIXEL coordinates in the 1920x1080 screenshot: x 0..1919, y 0..1079 — NEVER normalize/scale them to 0..1000! Prefer exact `(x,y)` from UIA_CONTROLS when a matching control is listed!):\n"
     '  {"act":"focus_window","app":"Antigravity|msedge|Code|notepad|WeChat|...","label":"切换到已打开窗口"}\n'
     '  {"act":"open_app","app":"notepad|calc|msedge|chrome|explorer|cmd|powershell|settings|https://...","label":"打开应用或网页"}\n'
-    '  {"act":"click","x":500,"y":500,"label":"点击"}\n'
-    '  {"act":"double_click","x":500,"y":500,"label":"双击"}\n'
-    '  {"act":"right_click","x":500,"y":500,"label":"右键"}\n'
-    '  {"act":"type","x":500,"y":500,"text":"内容","clear":false,"press_enter":false,"click_first":true,"label":"输入"}\n'
+    '  {"act":"click","x":960,"y":540,"label":"点击"}\n'
+    '  {"act":"double_click","x":960,"y":540,"label":"双击"}\n'
+    '  {"act":"right_click","x":960,"y":540,"label":"右键"}\n'
+    '  {"act":"type","text":"要输入的文字","press_enter":false,"label":"输入"}\n'
     '  {"act":"hotkey","keys":["ctrl","c"],"label":"快捷键"}\n'
-    '  {"act":"scroll","x":500,"y":500,"dy":-450,"label":"滚动"}\n'
+    '  {"act":"scroll","x":960,"y":540,"dy":-450,"label":"滚动"}\n'
     '  {"act":"wait","ms":500,"label":"等待加载"}\n'
-    '  {"act":"annotate","x":500,"y":500,"label":"短标记"}\n'
-    '  {"act":"callout","x":500,"y":500,"title":"卡片标题","text":"必填60~180字干货讲解，基于屏幕真实内容写清是什么/怎么用/核心特点，绝不能写空话！","circle":true,"duration_ms":14000}\n'
+    '  {"act":"annotate","x":960,"y":540,"label":"短标记"}\n'
+    '  {"act":"callout","x":960,"y":540,"title":"卡片标题","text":"必填60~180字干货讲解，基于屏幕真实内容写清是什么/怎么用/核心特点，绝不能写空话！","circle":true,"duration_ms":14000}\n'
     '  {"act":"bg_subtask","title":"任务简名","cmd":"PowerShell只读/诊断命令","label":"后台执行"}\n'
     '  {"act":"recall_memory","query":"关键词","minutes":60,"label":"回溯记忆"}\n'
     "Rules:\n"
     "1. SWITCH TO EXISTING DESKTOP APPS WITH `focus_window` FIRST! ALWAYS inspect `WINS` (format: `ProcessName.exe | WindowTitle`) BEFORE guessing any URL! If the user mentions an app like `Antigravity` / `VS Code` / `Edge` / `WeChat` that is ALREADY open in `WINS` (e.g. `Antigravity.exe | ...`), NEVER open a fake website like `anti.gravity.engineering` — IMMEDIATELY call `{\"act\":\"focus_window\",\"app\":\"Antigravity\"}`!\n"
     "2. LIVE USER STEERING HAS HIGHEST PRIORITY: If `LIVE_USER_STEERING` is present, IMMEDIATELY obey the user's mid-flight correction and abandon any wrong path!\n"
     "3. AUTONOMOUS LONG-HORIZON STATE LEDGER: Maintain `plan`, `completed`, `next_step`. NEVER set `done:true` until EVERY milestone is VISIBLY COMPLETE on screen! Keep waits short (`<=800ms`, or `1200ms` after opening URLs).\n"
-    "4. REAL EXPLANATIONS ONLY (NEVER FAKE-EXPLAIN!): When user asks to 讲解/总结/解释/介绍 what is on screen, DO NOT just say '已为你讲解' or keep scrolling endlessly! IMMEDIATELY read the actual visible content on screen and write a real 60-160 Chinese-char explanation in BOTH `explanation` AND `callout.text` placed beside the content (`x:520, y:360` or target coords), then set `done:true`!\n"
+    "4. REAL EXPLANATIONS ONLY (NEVER FAKE-EXPLAIN!): When user asks to 讲解/总结/解释/介绍 what is on screen, DO NOT just say '已为你讲解' or keep scrolling endlessly! IMMEDIATELY read the actual visible content on screen and write a real 60-160 Chinese-char explanation in BOTH `explanation` AND `callout.text` placed beside the content (e.g. `x:960, y:540` or target coords), then set `done:true`!\n"
     "5. DIRECT URL JUMPS: GitHub search -> `https://github.com/search?q=<kw>&type=repositories`, Bilibili -> `https://search.bilibili.com/all?keyword=<kw>`, Baidu -> `https://www.baidu.com/s?wd=<kw>`.\n"
     "6. SELECTIVE EXECUTION: Only return `addressed:false` on unmistakable third-party human chat / meeting talk. NEVER ignore user corrections or complaints.\n"
-    "7. UIA GROUNDING & STUCK RECOVERY: Prefer exact `(x,y)` from `UIA_CONTROLS`. If `STUCK_WARNING` appears, NEVER repeat the same failed action — switch strategy immediately!"
+    "7. UIA GROUNDING & STUCK RECOVERY: Prefer exact `(x,y)` from `UIA_CONTROLS`. If `STUCK_WARNING` appears, NEVER repeat the same failed action — switch strategy immediately!\n"
+    "8. `type` ACTIONS MUST INCLUDE NON-EMPTY `text` — e.g. {\"act\":\"type\",\"text\":\"bilibili.com\",\"press_enter\":true}. NEVER omit `text`! To enter a URL: {\"act\":\"hotkey\",\"keys\":[\"ctrl\",\"l\"]} then {\"act\":\"type\",\"text\":\"bilibili.com\",\"press_enter\":true}."
 )
 
 COMPOUND_GOAL_HINTS = (
@@ -289,36 +286,6 @@ def _should_use_planning_mode(text: str, step: int = 1) -> bool:
 
 SKYDIVE_SYSTEM_CONTROL = _SKYDIVE_SYSTEM_BASE + "\nMODE: LIVE CONTROL — act fast with 1-4 batched actions when addressed=true."
 SKYDIVE_SYSTEM_ANNOTATE = _SKYDIVE_SYSTEM_BASE + "\nMODE: ANNOTATE-ONLY — DO NOT click or type! Only use `annotate` and `speak` when addressed=true."
-
-
-def _normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
-    """Normalize both canonical `{"act": ...}` and compact shorthand dicts safely."""
-    if not isinstance(raw_actions, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for item in raw_actions:
-        if not isinstance(item, dict):
-            continue
-        if item.get("act"):
-            out.append(item)
-            continue
-        for k in ACTION_TYPES:
-            if k in item:
-                a = dict(item)
-                val = a.pop(k)
-                a["act"] = k
-                if k == "open_app" and isinstance(val, str):
-                    a.setdefault("app", val)
-                elif k == "wait" and isinstance(val, (int, float)):
-                    a.setdefault("ms", int(val))
-                elif k == "hotkey" and isinstance(val, list):
-                    a.setdefault("keys", val)
-                elif isinstance(val, (list, tuple)) and len(val) >= 2:
-                    a.setdefault("x", val[0])
-                    a.setdefault("y", val[1])
-                out.append(a)
-                break
-    return out
 
 
 def _is_explain_request(text: str) -> bool:
@@ -387,7 +354,8 @@ async def _plan_skydive_windows_batch(
     open_wins = win_ctx.get("open_windows", [])[:8]
     uia_raw = win_ctx.get("uia") or []
     uia_str = " ".join(
-        f"#{e.get('id')}{e.get('t')}\"{str(e.get('n',''))[:18]}\"({e.get('x')},{e.get('y')})"
+        f"#{e.get('id')}{e.get('t')}\"{str(e.get('n',''))[:18]}\""
+        f"({uia_to_pixel(e.get('x'), 1920)},{uia_to_pixel(e.get('y'), 1080)})"
         for e in uia_raw[:28]
     ) or "none"
     hist_txt = " | ".join(history[-5:]) if history else "none"
@@ -473,11 +441,11 @@ async def _plan_skydive_windows_batch(
                 buf += delta
                 parsed = _extract_json_object(buf)
                 if parsed is not None:
-                    parsed["actions"] = _normalize_actions(parsed.get("actions"))
+                    parsed["actions"] = normalize_planner_actions(parsed.get("actions"))
                     return parsed, (time.perf_counter() - t0) * 1000.0, track
     parsed = _extract_json_object(buf)
     if parsed is not None:
-        parsed["actions"] = _normalize_actions(parsed.get("actions"))
+        parsed["actions"] = normalize_planner_actions(parsed.get("actions"))
     else:
         print(f"[PARSE-WARN] track={track} raw_len={len(buf)} preview={buf[:200]!r}", flush=True)
     return parsed, (time.perf_counter() - t0) * 1000.0, track

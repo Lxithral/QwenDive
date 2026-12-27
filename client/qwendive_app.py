@@ -449,8 +449,11 @@ def execute_action_batch(
                 details.append(f"rclick({px},{py})")
                 time.sleep(0.06)
             elif act == "type":
+                txt = str(a.get("text", ""))
+                if not txt.strip():
+                    continue
                 click_first = bool(a.get("click_first", True))
-                if click_first and (x_n != 500 or y_n != 500):
+                if click_first and (x_n != 500 or y_n != 500) and not (x_n == 0 and y_n == 0):
                     move_cursor_smooth(px, py)
                     _send_mouse(MOUSEEVENTF_LEFTDOWN)
                     time.sleep(0.015)
@@ -461,7 +464,6 @@ def execute_action_batch(
                     time.sleep(0.02)
                     press_hotkey(["backspace"])
                     time.sleep(0.02)
-                txt = str(a.get("text", ""))
                 if txt:
                     type_unicode_direct(txt)
                     time.sleep(0.025)
